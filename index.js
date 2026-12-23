@@ -1102,6 +1102,7 @@ function rememberRecentImage(src, style) {
 }
 
 function saveStyleCover(src, id) {
+    if (!isDirect(getNaiParams())) { toastr.warning('표지는 NovelAI 직접 생성의 그림체에만 쓸 수 있습니다.', '오토픽'); return; }
     try {
         const name = styles.setCover(src, id);
         toastr.success(src ? `‘${name}’의 표지를 바꿨습니다.` : `‘${name}’의 표지를 없앴습니다.`, '오토픽');
@@ -2743,6 +2744,8 @@ function getFinalPrompt() {
 
             finalPrompt = finalPrompt.split(placeholder).join(replacement);
         }
+        // 등록한 캐릭터보다 큰 번호의 자리는 비운다.
+        finalPrompt = finalPrompt.replace(/\{autopic_char\d+\}/g, '');
     } else {
         for (let i = 1; i <= 20; i++) {
             finalPrompt = finalPrompt.split(`{autopic_char${i}}`).join("");
@@ -3412,9 +3415,7 @@ function observeAutopicMessageControls(mesId) {
     const messageElement = document.querySelector(`.mes[mesid="${numericMesId}"]`);
     if (!messageElement) return;
 
-    const existing = autopicMessageObservers.get(numericMesId);
-    if (existing?.target === messageElement) return;
-    if (existing?.observer) existing.observer.disconnect();
+    if (autopicMessageObservers.has(messageElement)) return;
 
     let scheduled = false;
     const observer = new MutationObserver(() => {
@@ -3425,26 +3426,28 @@ function observeAutopicMessageControls(mesId) {
             if (!messageElement.isConnected) { observer.disconnect(); return; }
             // Our own button insertions must not schedule another frame.
             observer.disconnect();
+            // 앞 메시지를 지우면 ST가 번호를 당기므로 그때그때 읽는다.
+            const id = Number(messageElement.getAttribute('mesid'));
             try {
                 // 번역을 켜고 끄면 글이 통째로 다시 그려져 그림이나 그림 버튼이 빠진다.
-                renderMessageSlots(numericMesId);
-                attachTagControls(numericMesId);
-                addRerollButtonToMessage(numericMesId);
-                removeMobileToggleFromMessage(numericMesId);
+                renderMessageSlots(id);
+                attachTagControls(id);
+                addRerollButtonToMessage(id);
+                removeMobileToggleFromMessage(id);
             } finally { observer.observe(messageElement, { childList: true, subtree: true }); }
         });
     });
 
     observer.observe(messageElement, { childList: true, subtree: true });
-    autopicMessageObservers.set(numericMesId, { observer, target: messageElement });
+    autopicMessageObservers.set(messageElement, observer);
 }
 
 function initializeAllAutopicMessageControls() {
     const context = getContext();
     if (!context?.chat) return;
 
-    for (const [id, entry] of autopicMessageObservers) {
-        if (!entry.target.isConnected) { entry.observer.disconnect(); autopicMessageObservers.delete(id); }
+    for (const [element, observer] of autopicMessageObservers) {
+        if (!element.isConnected) { observer.disconnect(); autopicMessageObservers.delete(element); }
     }
     document.querySelectorAll('#chat .mes[mesid]').forEach(element => {
         refreshAutopicMessageControls(Number(element.getAttribute('mesid')), [150]);
@@ -4070,7 +4073,8 @@ async function handleReroll(mesId, currentPrompt, targetAutopicId = null, target
 			}
 		}
 
-		if (generationPrompt.prompt || generationPrompt.naiPayload?.characterPrompts?.length) {
+		if (!generationPrompt.prompt && !generationPrompt.naiPayload?.characterPrompts?.length) toastr.warning('프롬프트가 비어 있어 그리지 않았습니다.', '오토픽');
+		else {
 
             try {
                 toastr.info("이미지 생성 중...");

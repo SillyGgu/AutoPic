@@ -309,6 +309,8 @@
 
 /* ── 빠른 패널 ─────────────────────────────────────── */
 #autopic_quick_button { position: relative; }
+/* ST가 입력창 버튼에 display: flex를 걸어 hidden만으로는 숨겨지지 않는다. */
+#autopic_quick_button[hidden] { display: none !important; }
 #autopic_quick_button.is-on::after { content: ''; position: absolute; right: 15%; bottom: 18%; width: 6px; height: 6px; border-radius: 50%; background: #4a90e2; }
 #autopic_quick_button.is-busy::before { animation: ap-pulse 1.2s ease-in-out infinite; }
 @keyframes ap-pulse { 50% { opacity: .25; } }

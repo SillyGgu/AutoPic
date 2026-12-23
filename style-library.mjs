@@ -147,6 +147,23 @@ export function createStyleController({ getNai, isDirect, getSettings, getSd, ge
         };
     }
 
+    /** 저장하지 못하면 입력 중이던 프롬프트를 적용하지 않은 상태로 되돌린다. */
+    function storeWithDrafts(store) {
+        const nai = getNai(), model = nai.generationMode, before = nai.directSettings, typed = drafts.copy(model);
+        drafts.commit(model);
+        try {
+            const settings = getSettings();
+            if (!settings) throw new Error('모델 설정을 아직 불러오지 못했습니다. 서버 플러그인 연결을 확인해 주세요.');
+            store(nai, styleSnapshot(nai, settings));
+        } catch (error) {
+            nai.directSettings = before;
+            drafts.restore(model, typed);
+            throw error;
+        }
+        undoState = null;
+        save(); refresh();
+    }
+
     function pick(id) {
         const nai = getNai();
         if (!isDirect(nai)) { selectSdStyle(id); return; }
@@ -178,23 +195,12 @@ export function createStyleController({ getNai, isDirect, getSettings, getSd, ge
         /** 선택만 해제한다. 현재 설정값은 바꾸지 않는다. */
         clear() { setActiveStyle(getNai(), ''); undoState = null; save(); },
         create(name) {
-            const nai = getNai();
             // 입력 중이던 프롬프트가 빠진 채 저장되지 않도록 먼저 반영한다.
-            drafts.commit(nai.generationMode);
-            const settings = getSettings();
-            if (!settings) throw new Error('모델 설정을 아직 불러오지 못했습니다. 서버 플러그인 연결을 확인해 주세요.');
-            setActiveStyle(nai, storeStyle(nai, name, styleSnapshot(nai, settings)));
-            undoState = null;
-            save(); refresh();
+            storeWithDrafts((nai, snapshot) => setActiveStyle(nai, storeStyle(nai, name, snapshot)));
         },
         update() {
-            const nai = getNai(), style = current();
-            drafts.commit(nai.generationMode);
-            const settings = getSettings();
-            if (!settings) throw new Error('모델 설정을 아직 불러오지 못했습니다. 서버 플러그인 연결을 확인해 주세요.');
-            storeStyle(nai, style.name, styleSnapshot(nai, settings), style.id);
-            undoState = null;
-            save(); refresh();
+            const style = current();
+            storeWithDrafts((nai, snapshot) => storeStyle(nai, style.name, snapshot, style.id));
         },
         revert() { pick(current().id); },
         async rename() {
