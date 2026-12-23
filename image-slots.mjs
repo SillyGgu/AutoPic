@@ -40,6 +40,10 @@ export function writeSlot(message, id, record) {
     }
     return found;
 }
+export function addSlotPage(record, page) {
+    const pages = record.images || (record.src ? [{ src: record.src, editText: record.editText, style: record.style }] : []);
+    return { ...page, images: [...pages, page] };
+}
 export function reserveSlot(message, original, editText, src = '') {
     const id = createAutopicId();
     const markup = slotMarkup(id);
@@ -53,7 +57,116 @@ export function reserveSlot(message, original, editText, src = '') {
 }
 export function clearSlotPrompts(message) {
     for (const extra of [message.extra, ...(message.swipe_info || []).map(i => i?.extra)]) {
-        for (const record of Object.values(extra?.[KEY] || {})) delete record.editText;
+        for (const record of Object.values(extra?.[KEY] || {})) {
+            delete record.editText;
+            delete record.style;
+            if (record.images) record.images = record.images.map(({ src }) => ({ src }));
+        }
+    }
+}
+// 번역기가 자리 표시의 따옴표나 글자를 바꾸면 태그 없이 이런 글자만 남기도 한다.
+const LEFTOVER = /\[\s*AutoPic[^\]\n]{0,20}\]/gi;
+export const stripSlotLeftovers = text => String(text ?? '').replace(/<span\b[^>]*data-autopic-slot[^>]*>[^<]*<\/span\s*>/gi, '').replace(LEFTOVER, '');
+/** 번역기가 망가뜨린 이 그림의 자리 표시를 원래 모양으로 되돌린다. order: 원문에 있는 자리의 차례. */
+export function restoreSlotMarkup(text, id, order) {
+    if (text.includes(slotMarkup(id))) return text;
+    const span = new RegExp(`<span\\b[^>]*${id}[^>]*>[^<]*</span\\s*>`, 'i');
+    if (span.test(text)) return text.replace(span, () => slotMarkup(id));
+    let at = -1;
+    return (text.match(LEFTOVER) || []).length === order.length
+        ? text.replace(LEFTOVER, left => ++at === order.indexOf(id) ? slotMarkup(id) : left) : text;
+}
+function createSlot(id) {
+    const slot = document.createElement('span');
+    slot.className = 'autopic-image-slot';
+    slot.dataset.autopicSlot = id;
+    slot.textContent = '[AutoPic 이미지]';
+    return slot;
+}
+/** 화면에 보이는 글줄마다, 그 줄 바로 뒤에 놓을 기준이 되는 노드. */
+function lineEnds(root) {
+    const ends = [];
+    const hasText = nodes => nodes.some(node => {
+        if (node.nodeType === Node.TEXT_NODE) return !!node.data.trim();
+        if (node.nodeType !== Node.ELEMENT_NODE) return false;
+        const copy = node.cloneNode(true);
+        for (const slot of copy.querySelectorAll('span[data-autopic-slot]')) slot.remove();
+        return !copy.matches('span[data-autopic-slot]') && (!!copy.textContent.trim() || !!copy.querySelector('img, iframe, video, hr'));
+    });
+    for (const block of root.childNodes) {
+        let line = [];
+        if (block.nodeName === 'P') {
+            for (const node of block.childNodes) {
+                if (node.nodeName !== 'BR') { line.push(node); continue; }
+                if (hasText(line)) ends.push(node);
+                line = [];
+            }
+        } else line = [block];
+        if (hasText(line)) ends.push(block);
+    }
+    return ends;
+}
+/** 번역문에서 사라진 그림 자리를 화면에서만 되살린다. 번역문은 번역기의 것이라 고치지 않는다. */
+function placeMissingSlots(root, message) {
+    const shown = message.extra?.display_text;
+    // 번역문에 표시가 온전한데 화면에 없다면 사용자의 정규식 등이 일부러 가린 것이다. 수정 창에도 넣지 않는다.
+    if (typeof shown !== 'string' || shown === message.mes || root.querySelector('textarea')) return;
+    const all = slotIds(message.mes), intact = new Set(slotIds(shown)), nodes = new Map();
+    for (const node of root.querySelectorAll('span[data-autopic-slot]')) {
+        const id = all.find(item => node.dataset.autopicSlot.includes(item));
+        if (!id) continue;
+        node.dataset.autopicSlot = id;
+        if (!nodes.has(id)) nodes.set(id, node);
+    }
+    const missing = all.filter(id => !nodes.has(id) && !intact.has(id));
+    if (!missing.length || !root.textContent.trim()) return;
+
+    const left = [], walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) {
+        const node = walker.currentNode, owner = node.parentElement.closest('span[data-autopic-slot]');
+        if (owner && all.includes(owner.dataset.autopicSlot)) continue;
+        for (const match of node.data.matchAll(LEFTOVER)) left.push({ node, owner, start: match.index, end: match.index + match[0].length });
+    }
+    if (left.length === missing.length) {
+        left.map((place, i) => ({ ...place, id: missing[i] })).reverse().forEach(({ node, owner, start, end, id }) => {
+            if (owner) { owner.replaceWith(createSlot(id)); return; }
+            const range = document.createRange();
+            range.setStart(node, start);
+            range.setEnd(node, end);
+            range.deleteContents();
+            range.insertNode(createSlot(id));
+        });
+        return;
+    }
+
+    const countLines = text => text.replace(new RegExp(SLOT_PATTERN, 'g'), '').split('\n').filter(line => line.trim()).length;
+    const total = countLines(message.mes), ends = lineEnds(root);
+    const lineOf = id => {
+        const before = countLines(message.mes.slice(0, message.mes.indexOf(slotMarkup(id))));
+        // 번역하며 줄 수가 달라졌으면 비슷한 높이에 놓는다.
+        return !before || ends.length === total ? before : Math.max(1, Math.round(before / total * ends.length));
+    };
+    const last = new Map();
+    for (const id of all) {
+        const line = Math.min(lineOf(id), ends.length), present = nodes.get(id);
+        if (present) {
+            let block = present;
+            while (block.parentNode !== root) block = block.parentNode;
+            last.set(line, block);
+            continue;
+        }
+        if (!missing.includes(id)) continue;
+        const slot = createSlot(id), after = last.get(line) || ends[line - 1];
+        if (after?.nodeName === 'BR') {
+            const gap = document.createElement('br');
+            after.after(slot, gap);
+            last.set(line, gap);
+        } else {
+            const block = document.createElement('p');
+            block.append(slot);
+            if (after) after.after(block); else root.prepend(block);
+            last.set(line, block);
+        }
     }
 }
 function restoreEncodedSlots(root, active, records) {
@@ -83,12 +196,8 @@ function restoreEncodedSlots(root, active, records) {
         const range = document.createRange();
         range.setStart(start.node, match.index - start.start);
         range.setEnd(end.node, endOffset - end.start);
-        const slot = document.createElement('span');
-        slot.className = 'autopic-image-slot';
-        slot.dataset.autopicSlot = match[1];
-        slot.textContent = '[AutoPic 이미지]';
         range.deleteContents();
-        range.insertNode(slot);
+        range.insertNode(createSlot(match[1]));
     }
 }
 function repairSlotWrappers(root, active) {
@@ -121,6 +230,7 @@ export function renderSlots(root, message, { eagerSlotId = null } = {}) {
     const active = new Set(slotIds(message.mes));
     const records = id => message.extra?.[KEY]?.[id] || message.swipe_info?.[message.swipe_id ?? 0]?.extra?.[KEY]?.[id];
     restoreEncodedSlots(root, active, records);
+    placeMissingSlots(root, message);
     repairSlotWrappers(root, active);
     // The data attribute owns identity; renderer/sanitizer class changes must not hide images.
     for (const node of root.querySelectorAll('span[data-autopic-slot]')) {

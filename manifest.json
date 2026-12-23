@@ -3,9 +3,9 @@
     "requires": [],
     "optional": [],
     "js": "index.js",
-    "css": "nai-studio.css",
+    "css": "autopic.css",
     "author": "SillyGgu",
-    "version": "2.1.1",
+    "version": "3.13.18",
     "homePage": "https://github.com/SillyGgu/AutoPic",
-    "auto_update": true
+    "auto_update": false
 }

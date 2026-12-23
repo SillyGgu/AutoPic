@@ -1,713 +1,360 @@
 <div class="inline-drawer">
     <div class="inline-drawer-toggle inline-drawer-header">
-        <b data-i18n="Image Auto Generation" style="color: #4a90e2;">오토픽:이미지 자동 생성</b>
+        <b class="ap-drawer-title">오토픽 <span id="ap_header_status" class="ap-header-status"></span></b>
         <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
     </div>
-    <div class="inline-drawer-content" style="padding: 15px; background-color: #1a1a1c; border-radius: 0 0 8px 8px; color: #ffffff;">
-        
-        <div class="image-gen-nav-container">
-            <div class="image-gen-nav-item active" data-tab="tab-gen-general">⚙️ 기본 설정</div>
-            <div class="image-gen-nav-item" data-tab="tab-gen-templates">🎨 프롬프트 템플릿</div>
-            <div class="image-gen-nav-item" data-tab="tab-gen-linking">🔗 캐릭터 연동</div>
-        </div>
-        
-        <div id="tab-gen-general" class="image-gen-tab-content active">
-            <div class="image-gen-card">
-                <h3 class="gen-section-title">🎨 테마 설정</h3>
-                <div class="theme-selection-container">
-                    <div class="theme-dot dark active" data-theme="dark" title="다크"></div>
-                    <div class="theme-dot light" data-theme="light" title="라이트"></div>
-                    <div class="theme-dot pink" data-theme="pink" title="벚꽃 핑크"></div>
-                </div>
-            </div>
+    <div class="inline-drawer-content ap-body">
+        <nav class="ap-tabs" role="tablist" aria-label="오토픽 설정">
+            <button type="button" role="tab" class="ap-tab active" data-tab="tab-gen-general" aria-selected="true"><i class="fa-solid fa-house" aria-hidden="true"></i>시작</button>
+            <button type="button" role="tab" class="ap-tab" data-tab="tab-gen-style" aria-selected="false"><i class="fa-solid fa-palette" aria-hidden="true"></i>그림체</button>
+            <button type="button" role="tab" class="ap-tab" data-tab="tab-gen-image" aria-selected="false"><i class="fa-solid fa-sliders" aria-hidden="true"></i>생성값</button>
+            <button type="button" role="tab" class="ap-tab" data-tab="tab-gen-character" aria-selected="false"><i class="fa-solid fa-user" aria-hidden="true"></i>캐릭터</button>
+            <button type="button" role="tab" class="ap-tab" data-tab="tab-gen-templates" aria-selected="false"><i class="fa-solid fa-message" aria-hidden="true"></i>지시문</button>
+        </nav>
 
-            <div class="image-gen-card">
-                <h3 class="gen-section-title">작동 방식</h3>
-                <div class="flex-container flexnowrap margin-bottom-15" style="align-items: center; gap: 20px;">
-                    <label for="image_generation_insert_type" style="flex-shrink: 0; min-width: 120px;">이미지 삽입 유형</label>
-                    <select id="image_generation_insert_type" class="gen-custom-input flex1">
-                        <option value="inline">현재 메시지에 삽입</option>
-                        <option value="replace">태그 치환 모드</option>
-                        <option value="new">새 메시지로 생성</option>
-                        <option value="disabled">사용 안 함</option>
-                    </select>
+        <!-- 시작 -->
+        <div id="tab-gen-general" class="ap-tab-panel active" role="tabpanel">
+            <section class="ap-card">
+                <label class="ap-switch-row ap-main-switch"><span><strong>답변마다 자동으로 그리기</strong><small>AI 답변에 그림 태그가 있으면 바로 그림을 만듭니다.</small></span><input type="checkbox" id="autopic_enabled" class="ap-toggle" role="switch"><span class="ap-switch" aria-hidden="true"></span></label>
+                <div class="ap-mini-title">그림을 넣을 위치</div>
+                <div class="ap-options" id="autopic_insert_type" role="group" aria-label="그림을 넣을 곳">
+                    <button type="button" class="ap-option" data-insert="inline" aria-pressed="false"><i class="fa-solid fa-image" aria-hidden="true"></i><strong>메시지 아래</strong><small>넘겨 볼 수 있는 갤러리</small></button>
+                    <button type="button" class="ap-option" data-insert="replace" aria-pressed="false"><i class="fa-solid fa-align-left" aria-hidden="true"></i><strong>글 사이</strong><small>태그가 있던 자리에</small></button>
+                    <button type="button" class="ap-option" data-insert="new" aria-pressed="false"><i class="fa-solid fa-comment" aria-hidden="true"></i><strong>새 메시지</strong><small>그림만 따로</small></button>
                 </div>
-                <div class="flex-container flexnowrap" style="margin-top: 10px;">
-                    <label class="gen-checkbox-label" for="prompt_injection_enabled">
-                        <input type="checkbox" id="prompt_injection_enabled">
-                        <span>프롬프트 주입 활성화</span>
-                    </label>
-                </div>
-            </div>
+                <ul id="autopic_readiness" class="ap-readiness" aria-live="polite"></ul>
+            </section>
 
-            <div class="image-gen-card autopic-translation-card">
-                <label for="autopic_translation_compatibility" class="gen-section-title">번역기 호환</label>
-                <select id="autopic_translation_compatibility" class="gen-custom-input">
-                    <option value="off">사용 안 함</option>
-                    <option value="slots">고정 이미지 슬롯</option>
-                </select>
-                <small id="autopic_translation_detected"></small>
-                <div id="autopic_translation_details" hidden>
-                    <p>번역 후에도 이미지가 글 사이의 원래 위치에 남습니다. 이미지를 다시 생성해도 번역문은 그대로 유지합니다. 이 옵션을 켠 뒤 태그 치환 모드로 만든 이미지부터 적용됩니다.</p>
-                    <p>llm-translator-custom에는 이미지 위치 표시를 건드리지 않도록 하는 규칙을 자동으로 넣습니다. 다른 번역기의 동작은 보장하지 않습니다. AutoPic이 없는 환경에서는 그림 대신 [AutoPic 이미지]라는 안내만 보일 수 있습니다.</p>
-                    <button id="autopic_convert_slots" type="button" class="menu_button"><i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true"></i> 예전 방식의 이미지를 번역용으로 바꾸기</button>
-                    <small>예전에 태그 치환 모드로 글 사이에 넣은 이미지에만 사용하세요. 이미 번역용으로 만든 이미지, 메시지에 따로 삽입한 이미지, 일반 첨부 이미지는 바꾸지 않습니다. 실행 전에 개수와 영향을 안내합니다.</small>
+            <section class="ap-card">
+                <div class="ap-title" role="heading" aria-level="3">수동 생성</div>
+                <div class="ap-field-grid">
+                    <label class="ap-field">연결 프로필<select id="autopic_manual_profile" class="ap-input"><option value="">현재 연결 사용</option></select></label>
+                    <label class="ap-field">그림 1장당 최대 토큰<input id="autopic_manual_max_tokens" class="ap-input" type="number" min="128" max="4096" step="1"><small>전체 한도는 이 값 × 그림 개수입니다.</small></label>
                 </div>
-            </div>
+            </section>
 
-            <div class="image-gen-card">
-                <h3 class="gen-section-title">고급 인젝션 설정</h3>
-                <div class="flex-container flexnowrap margin-bottom-15" style="align-items: center; gap: 20px;">
-                    <label style="flex-shrink: 0; min-width: 120px;">주입 위치</label>
-                    <select id="prompt_injection_position" class="gen-custom-input flex1">
-                        <option value="deep_system">System (권장)</option>
-                        <option value="deep_user">User</option>
-                        <option value="deep_assistant">AI Assistant</option>
-                    </select>
+            <section class="ap-card">
+                <div class="ap-title" role="heading" aria-level="3">화면</div>
+                <div class="ap-row"><span>테마</span>
+                    <div class="ap-theme-row" role="group" aria-label="테마">
+                        <button type="button" class="ap-theme" data-theme="auto" title="실리태번 색 따라가기" aria-label="실리태번 색 따라가기"></button>
+                        <button type="button" class="ap-theme" data-theme="dark" title="다크" aria-label="다크"></button>
+                        <button type="button" class="ap-theme" data-theme="light" title="라이트" aria-label="라이트"></button>
+                        <button type="button" class="ap-theme" data-theme="pink" title="벚꽃" aria-label="벚꽃"></button>
+                    </div>
                 </div>
-                <div class="flex-container flexnowrap margin-bottom-15" style="align-items: center; gap: 20px;">
-                    <label style="flex-shrink: 0; min-width: 120px;">주입 깊이 (Depth)</label>
-                    <input id="prompt_injection_depth" class="gen-custom-input" type="number" min="0" max="100" style="width: 80px;">
-                </div>
-                <div style="border-top: 1px dashed var(--ap-border); padding-top: 18px; margin-top: 5px; opacity: 0.7;">
-                    <label style="display:block; margin-bottom:5px; font-size:0.85rem; color: #cccccc; font-weight: bold;">
-                        추출 정규식 (Regex)
-                        <span style="font-size: 0.7rem; font-weight: normal; background: var(--ap-accent); color: #ffffff; border-radius: 4px; padding: 2px 7px; margin-left: 6px; vertical-align: middle;">LEGACY</span>
-                    </label>
-                    <p style="font-size: 0.78rem; color: var(--ap-text-vague); margin-bottom: 8px; line-height: 1.5;">
-                        구버전 <code style="background:var(--ap-bg-input); padding: 1px 5px; border-radius: 3px;">&lt;pic prompt="..."&gt;</code> 방식 전용입니다. <code style="background:var(--ap-bg-input); padding: 1px 5px; border-radius: 3px;">&lt;autopic&gt;</code> 사용 시 무시됩니다.
-                    </p>
-                    <textarea id="prompt_injection_regex" class="gen-custom-input" rows="2" placeholder="예: /<pic[^>]*\sprompt=([^>]*?)>/g"></textarea>
-                </div>
-            </div>
+                <label class="ap-switch-row"><span><strong>입력창 옆 빠른 버튼</strong></span><input type="checkbox" id="autopic_quick_enabled" class="ap-toggle" role="switch"><span class="ap-switch" aria-hidden="true"></span></label>
+                <label class="ap-switch-row"><span><strong>빠른 패널에 최근 그림 보이기</strong><small>마지막으로 만든 그림 24장</small></span><input type="checkbox" id="autopic_recent_enabled" class="ap-toggle" role="switch"><span class="ap-switch" aria-hidden="true"></span></label>
+                <label class="ap-switch-row"><span><strong>빠른 패널에 수동 생성 연결 프로필 보이기</strong></span><input type="checkbox" id="autopic_quick_profile_enabled" class="ap-toggle" role="switch"><span class="ap-switch" aria-hidden="true"></span></label>
+                <label class="ap-switch-row"><span><strong>메시지마다 그리기 버튼</strong></span><input type="checkbox" id="autopic_manual_enabled" class="ap-toggle" role="switch"><span class="ap-switch" aria-hidden="true"></span></label>
+            </section>
 
-			<!-- ★ NAI 서버 플러그인 카드 -->
-            <div class="image-gen-card">
-                <h3 class="gen-section-title">수동 이미지 생성</h3>
-                <div class="flex-container flexnowrap" style="margin-bottom: 14px;">
-                    <label class="gen-checkbox-label" for="autopic_manual_enabled">
-                        <input type="checkbox" id="autopic_manual_enabled">
-                        <span>메시지 툴바에 수동 생성 버튼 표시</span>
-                    </label>
+            <details class="ap-card ap-foldout">
+                <summary><span>마법봉 메뉴 버튼<small>입력창 마법봉 메뉴에 보일 버튼</small></span><i class="fa-solid fa-chevron-down ap-chevron" aria-hidden="true"></i></summary>
+                <div class="ap-foldout-body">
+                    <label class="ap-switch-row"><span><strong>오토픽 빠른 패널</strong></span><input type="checkbox" data-wand="autopic_menu_item" class="ap-toggle" role="switch"><span class="ap-switch" aria-hidden="true"></span></label>
+                    <label class="ap-switch-row"><span><strong>삽화 수동 생성</strong></span><input type="checkbox" data-wand="autopic_manual_wand_button" class="ap-toggle" role="switch"><span class="ap-switch" aria-hidden="true"></span></label>
+                    <label class="ap-switch-row"><span><strong>삽화 다시 뽑기</strong></span><input type="checkbox" data-wand="st_image_reroll_wand_button" class="ap-toggle" role="switch"><span class="ap-switch" aria-hidden="true"></span></label>
+                    <label class="ap-switch-row"><span><strong>자동 생성 켜기·끄기</strong></span><input type="checkbox" data-wand="st_image_toggle_active_button" class="ap-toggle" role="switch"><span class="ap-switch" aria-hidden="true"></span></label>
                 </div>
-                <div class="flex-container flexnowrap margin-bottom-15" style="align-items: center; gap: 20px;">
-                    <label for="autopic_manual_profile" style="flex-shrink: 0; min-width: 120px;">연결 프로필</label>
-                    <select id="autopic_manual_profile" class="gen-custom-input flex1">
-                        <option value="">현재 사용 중인 연결 · ST 설정 사용</option>
-                    </select>
-                </div>
-                <div class="flex-container flexnowrap" style="align-items: center; gap: 20px;">
-                    <label for="autopic_manual_max_tokens" style="flex-shrink: 0; min-width: 120px;">삽화당 최대 토큰</label>
-                    <input id="autopic_manual_max_tokens" class="gen-custom-input" type="number" min="128" max="4096" step="1" style="width: 100px;">
-                </div>
-                <p style="font-size: 0.78rem; color: var(--ap-text-vague); margin-top: 10px; line-height: 1.5;">
-                    버튼을 누르면 장면 요청, 삽화 개수, 자유 배치/하단 배치, 참고 대화를 선택할 수 있습니다. 기본 참고 범위는 선택한 메시지 1개입니다. ‘현재 사용 중인 연결’은 현재 API·모델로 선택한 문맥만 전송합니다. 별도 Connection Profile도 사용할 수 있습니다. 여러 장은 서로 다른 장면으로 작성하며, 전체 출력 토큰 한도는 위 값 × 삽화 개수입니다.
-                </p>
-            </div>
-
-			<div class="image-gen-card ap-studio" id="nai-params-card">
-    <header class="ap-studio-header">
-        <div class="ap-heading-icon"><i class="fa-solid fa-sliders" aria-hidden="true"></i></div>
-        <div><span class="ap-eyebrow">NOVELAI STUDIO</span><h3>이미지 생성 설정</h3></div>
-        <span id="nai_model_badge" class="ap-badge">ST</span>
-    </header>
-    <div class="ap-model-field">
-        <label for="nai_generation_mode">생성 방식</label>
-        <select id="nai_generation_mode" class="gen-custom-input">
-            <option value="legacy">ST Image Generation · 기존 방식</option>
-            <option value="nai-diffusion-4-5-full">AutoPic · V4.5 Full</option>
-            <option value="nai-diffusion-5-full">AutoPic · V5 Full</option>
-        </select>
-    </div>
-    <div id="nai_direct_options" hidden>
-        <section class="ap-style-presets" aria-label="그림체 프리셋">
-            <label class="ap-field" for="nai_style_select"><span><i class="fa-solid fa-palette" aria-hidden="true"></i> 그림체 프리셋</span></label>
-            <div class="ap-preset-row">
-                <select id="nai_style_select" class="gen-custom-input" aria-label="저장된 그림체"><option value="">그림체 선택…</option></select>
-                <button id="nai_style_update" type="button" class="ap-icon-button" title="현재 설정으로 갱신" aria-label="그림체 갱신" disabled><i class="fa-solid fa-rotate" aria-hidden="true"></i></button>
-                <button id="nai_style_delete" type="button" class="ap-icon-button" title="그림체 삭제" aria-label="그림체 삭제" disabled><i class="fa-solid fa-trash-can" aria-hidden="true"></i></button>
-            </div>
-            <div class="ap-preset-row">
-                <input id="nai_style_name" class="gen-custom-input" maxlength="48" placeholder="새 그림체 이름" aria-label="그림체 이름">
-                <button id="nai_style_save" type="button" class="ap-icon-button" title="현재 설정을 새 그림체로 저장" aria-label="새 그림체 저장"><i class="fa-solid fa-plus" aria-hidden="true"></i></button>
-            </div>
-            <p class="ap-help">모델별 생성 설정 · 그림체/UC 프롬프트 저장. Seed, 캐릭터, 참조 이미지는 현재 설정을 유지합니다.</p>
-            <p id="nai_style_status" class="ap-import-status" role="status" hidden></p>
-        </section>
-        <div class="ap-import-bar" id="nai_metadata_dropzone">
-            <div class="ap-import-copy"><i class="fa-regular fa-image" aria-hidden="true"></i><div><strong>이미지에서 설정 가져오기</strong><small>원본 파일을 놓거나 선택하세요 · PNG / WebP / JPEG</small></div></div>
-            <button type="button" id="nai_metadata_pick" class="ap-icon-button" title="이미지 파일 선택" aria-label="이미지 파일 선택"><i class="fa-solid fa-file-import" aria-hidden="true"></i></button>
-            <input type="file" id="nai_metadata_file" accept="image/png,image/webp,image/jpeg,.png,.webp,.jpg,.jpeg" hidden>
-        </div>
-        <p id="nai_metadata_status" class="ap-import-status" role="status" aria-live="polite" hidden></p>
-        <section id="nai_metadata_preview" class="ap-import-preview" hidden aria-label="가져올 설정 미리보기">
-            <div class="ap-section-heading"><div><i class="fa-solid fa-file-circle-check" aria-hidden="true"></i><h4>불러올 설정</h4></div><button type="button" id="nai_metadata_close" class="ap-icon-button ap-small" title="가져오기 닫기" aria-label="가져오기 닫기"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button></div>
-            <p id="nai_metadata_filename" class="ap-file-name"></p>
-            <div id="nai_metadata_summary" class="ap-meta-summary"></div>
-            <p class="ap-help">켜진 항목만 가져옵니다. 메인·UC·캐릭터는 기본 제외이며, 끈 항목은 현재 설정을 유지합니다.</p>
-            <div class="ap-import-choices">
-                <label class="ap-switch-row"><span><strong>생성값</strong><small>크기·샘플링·색감 / 현재 참조 기능 끄기</small></span><input type="checkbox" id="nai_import_generation" class="ap-toggle" role="switch" checked></label>
-                <label class="ap-switch-row"><span><strong>고정 Seed</strong><small>이미지에 기록된 시드</small></span><input type="checkbox" id="nai_import_seed" class="ap-toggle" role="switch" checked></label>
-                <label class="ap-switch-row"><span><strong>메인 프롬프트</strong><small>공통 그림체 교체 · 저장 전 편집 내용도 교체</small></span><input type="checkbox" id="nai_import_prompts" class="ap-toggle" role="switch"></label>
-                <label class="ap-switch-row"><span><strong>UC 프롬프트</strong><small>제외 요소 교체 · 메인과 별도로 선택</small></span><input type="checkbox" id="nai_import_uc" class="ap-toggle" role="switch"></label>
-                <label class="ap-switch-row"><span><strong>캐릭터·위치</strong><small>현재 모델에 저장 / 채팅 캐릭터 대신 사용</small></span><input type="checkbox" id="nai_import_characters" class="ap-toggle" role="switch"></label>
-            </div>
-            <details class="ap-meta-detail"><summary>프롬프트 미리보기</summary><pre id="nai_metadata_prompt"></pre></details>
-            <ul id="nai_metadata_warnings" class="ap-notices"></ul>
-            <div class="ap-action-row"><span>선택한 항목만 변경됩니다</span><button type="button" id="nai_metadata_apply" class="gen-btn gen-btn-blue"><i class="fa-solid fa-check" aria-hidden="true"></i>설정 적용</button></div>
-        </section>
-        <p id="nai_direct_status" class="ap-capability-line" role="status"></p>
-        <section class="ap-panel">
-            <div class="ap-section-heading"><div><i class="fa-solid fa-expand" aria-hidden="true"></i><h4>캔버스</h4></div><span id="nai_resolution_label" class="ap-value-label">832 × 1216</span></div>
-            <div class="ap-aspect-picker" role="group" aria-label="해상도 프리셋">
-                <button type="button" data-resolution="square" aria-pressed="false" title="정사각형 · 1024 × 1024"><i class="fa-regular fa-square" aria-hidden="true"></i><strong>정사각형</strong><small>1024 × 1024</small></button>
-                <button type="button" data-resolution="landscape" aria-pressed="false" title="가로 · 1216 × 832"><i class="fa-regular fa-image" aria-hidden="true"></i><strong>가로</strong><small>1216 × 832</small></button>
-                <button type="button" data-resolution="portrait" aria-pressed="true" title="세로 · 832 × 1216"><i class="fa-solid fa-image-portrait" aria-hidden="true"></i><strong>세로</strong><small>832 × 1216</small></button>
-            </div>
-            <details id="nai_custom_resolution" class="ap-custom-resolution"><summary><i class="fa-solid fa-ruler-combined" aria-hidden="true"></i>직접 입력</summary>
-                <div class="ap-size-fields"><label class="ap-field">너비<input class="gen-custom-input" data-direct="width" type="number" min="64" max="2048" step="64"></label><button type="button" id="nai_swap_size" class="ap-icon-button" title="너비와 높이 바꾸기" aria-label="너비와 높이 바꾸기"><i class="fa-solid fa-right-left" aria-hidden="true"></i></button><label class="ap-field">높이<input class="gen-custom-input" data-direct="height" type="number" min="64" max="2048" step="64"></label></div>
-                <p class="ap-help">64px 단위 · 한 변 최대 2048px</p>
             </details>
-        </section>
-        <section class="ap-panel">
-            <div class="ap-section-heading"><div><i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true"></i><h4>생성</h4></div><span class="ap-section-hint">디테일과 프롬프트 반영</span></div>
-            <div class="ap-field-grid">
-                <label class="ap-field">Steps<input class="gen-custom-input" data-direct="steps" type="number" min="1" max="50" step="1"><small>이미지를 다듬는 횟수</small></label>
-                <label class="ap-field">Guidance<input class="gen-custom-input" data-direct="scale" type="number" min="0" max="10" step="0.1"><small>프롬프트 반영 강도</small></label>
-                <label class="ap-field">Sampler<select class="gen-custom-input" data-direct="sampler"></select></label>
-                <label class="ap-field">Noise schedule<select class="gen-custom-input" data-direct="scheduler"></select></label>
-            </div>
-            <div class="ap-feature-row" data-feature="transparency"><label class="ap-switch-row"><span><strong><i class="fa-solid fa-chess-board" aria-hidden="true"></i>투명 배경</strong><small>알파 채널이 있는 PNG로 생성</small></span><input class="ap-toggle" data-direct="transparent" type="checkbox" role="switch"></label></div>
-            <div class="ap-feature-row" data-feature="variety"><label class="ap-switch-row"><span><strong><i class="fa-solid fa-shuffle" aria-hidden="true"></i>Variety Boost</strong><small>구도와 표현의 다양성</small></span><input class="ap-toggle" data-direct="variety" type="checkbox" role="switch"></label></div>
-        </section>
-        <details class="ap-panel ap-foldout">
-            <summary><i class="fa-solid fa-pen-nib" aria-hidden="true"></i><span>프롬프트 &amp; 스타일<small>품질 태그, 공통 그림체와 UC</small></span><i class="fa-solid fa-chevron-down ap-chevron" aria-hidden="true"></i></summary>
-            <div class="ap-foldout-body">
-                <div class="ap-field-grid"><label class="ap-field">Quality tags<select class="gen-custom-input" data-direct="quality"></select></label><label class="ap-field">UC preset<select class="gen-custom-input" data-direct="ucPreset"><option value="heavy">Heavy</option><option value="light">Light</option><option value="humanFocus">Human focus</option><option value="furryFocus">Furry focus</option><option value="none">없음</option></select></label></div>
-                <label class="ap-field">Dataset<select class="gen-custom-input" data-direct="dataset"><option value="anime">Anime</option><option value="furry">Furry</option><option value="background">Background</option></select></label>
-                <div class="ap-field">
-                    <div class="ap-prompt-heading"><label for="nai_main_prompt">메인 · 그림체 프롬프트</label><button type="button" class="ap-icon-button" data-save-prompt="prefix" title="메인 프롬프트 저장" aria-label="메인 프롬프트 저장" disabled><i class="fa-solid fa-floppy-disk" aria-hidden="true"></i></button></div>
-                    <textarea id="nai_main_prompt" class="gen-custom-input" data-direct="prefix" rows="3" placeholder="그림체, 조명 등 모든 장면에 적용할 프롬프트" aria-describedby="nai_main_prompt_status"></textarea>
-                    <small id="nai_main_prompt_status" data-prompt-status="prefix" role="status">저장된 내용</small>
+
+            <details class="ap-card ap-foldout">
+                <summary><span>번역기와 함께 쓰기<small id="autopic_translation_detected"></small></span><i class="fa-solid fa-chevron-down ap-chevron" aria-hidden="true"></i></summary>
+                <div class="ap-foldout-body">
+                    <label class="ap-field">번역기 호환<select id="autopic_translation_compatibility" class="ap-input">
+                        <option value="off">사용 안 함</option>
+                        <option value="slots">고정 이미지 슬롯</option>
+                    </select></label>
+                    <div id="autopic_translation_details" hidden>
+                        <p class="ap-help">번역한 뒤에도 그림이 글 사이에 남습니다. 켠 다음 ‘글 사이’ 방식으로 만든 그림부터 적용됩니다. llm-translator-custom에는 자리 표시를 보호하는 규칙을 자동으로 넣습니다. 다른 번역기가 그림 자리를 지우면 원래 자리와 가까운 곳에 보여 줍니다.</p>
+                        <button id="autopic_convert_slots" type="button" class="ap-button">이 채팅의 예전 그림을 번역용으로 바꾸기</button>
+                        <p class="ap-help">예전에 ‘글 사이’로 넣은 그림만 바꿉니다. 실행 전에 개수와 영향을 알려 드립니다.</p>
+                    </div>
                 </div>
-                <div class="ap-field">
-                    <div class="ap-prompt-heading"><label for="nai_uc_prompt">추가 UC</label><button type="button" class="ap-icon-button" data-save-prompt="negative_prompt" title="UC 프롬프트 저장" aria-label="UC 프롬프트 저장" disabled><i class="fa-solid fa-floppy-disk" aria-hidden="true"></i></button></div>
-                    <textarea id="nai_uc_prompt" class="gen-custom-input" data-direct="negative_prompt" rows="2" placeholder="제외할 요소" aria-describedby="nai_uc_prompt_status"></textarea>
-                    <small id="nai_uc_prompt_status" data-prompt-status="negative_prompt" role="status">저장된 내용</small>
+            </details>
+        </div>
+
+        <!-- 그림체 -->
+        <div id="tab-gen-style" class="ap-tab-panel" role="tabpanel">
+            <section class="ap-card">
+                <div id="autopic_style_picker"></div>
+                <div id="autopic_style_undo" class="ap-undo" hidden><span></span><button type="button" class="ap-link-button">되돌리기</button></div>
+                <div id="autopic_style_modified" class="ap-button-row" hidden>
+                    <button type="button" class="ap-button ap-primary" data-style-action="update">바뀐 값 저장</button>
+                    <button type="button" class="ap-button" data-style-action="revert">저장된 값으로</button>
                 </div>
-                <p class="ap-help">각 저장 아이콘을 눌러야 생성·프리셋에 반영됩니다. 미저장 편집은 모델 전환 시 유지되며 페이지를 새로 고치면 사라집니다. 프리셋 적용은 저장된 그림체로 교체합니다.</p>
+                <div id="autopic_style_tools" class="ap-button-row ap-direct-only">
+                    <button type="button" class="ap-text-button" data-style-action="rename"><i class="fa-solid fa-pen" aria-hidden="true"></i>이름 변경</button>
+                    <button type="button" class="ap-text-button ap-danger" data-style-action="remove"><i class="fa-solid fa-trash-can" aria-hidden="true"></i>삭제</button>
+                </div>
+                <form id="autopic_style_new" class="ap-inline-form ap-direct-only">
+                    <input id="nai_style_name" class="ap-input" maxlength="48" placeholder="새 그림체 이름" aria-label="새 그림체 이름">
+                    <button type="submit" class="ap-icon-button" title="새 그림체로 저장" aria-label="새 그림체로 저장"><i class="fa-solid fa-plus" aria-hidden="true"></i></button>
+                </form>
+                <p id="nai_style_status" class="ap-status" role="status" hidden></p>
+            </section>
+
+            <details class="ap-card ap-foldout ap-direct-only">
+                <summary><span>그림 파일에서 설정 가져오기<small>NovelAI로 만든 원본 그림</small></span><i class="fa-solid fa-chevron-down ap-chevron" aria-hidden="true"></i></summary>
+                <div class="ap-foldout-body">
+                <div class="ap-dropzone" id="nai_metadata_dropzone">
+                    <span>NovelAI 원본 파일을 여기에 놓으세요.<small>PNG · WebP · JPEG, 40MB 이하</small></span>
+                    <button type="button" id="nai_metadata_pick" class="ap-button">파일 선택</button>
+                    <input type="file" id="nai_metadata_file" accept="image/png,image/webp,image/jpeg,.png,.webp,.jpg,.jpeg" hidden>
+                </div>
+                <p id="nai_metadata_status" class="ap-status" role="status" aria-live="polite" hidden></p>
+                <div id="nai_metadata_preview" class="ap-import-preview" hidden aria-label="가져올 설정 미리보기">
+                    <div class="ap-field-head"><strong id="nai_metadata_filename" class="ap-file-name"></strong><button type="button" id="nai_metadata_close" class="ap-icon-button" title="가져오기 닫기" aria-label="가져오기 닫기"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button></div>
+                    <div id="nai_metadata_summary" class="ap-meta-summary"></div>
+                    <label class="ap-switch-row"><span><strong>생성값</strong><small>크기·샘플링·색감. 참조 기능은 꺼집니다.</small></span><input type="checkbox" id="nai_import_generation" class="ap-toggle" role="switch" checked><span class="ap-switch" aria-hidden="true"></span></label>
+                    <label class="ap-switch-row"><span><strong>Seed 고정</strong><small>그림에 기록된 Seed 사용</small></span><input type="checkbox" id="nai_import_seed" class="ap-toggle" role="switch"><span class="ap-switch" aria-hidden="true"></span></label>
+                    <label class="ap-switch-row"><span><strong>그림체 프롬프트</strong><small>지금 입력된 내용과 품질 태그를 바꿉니다.</small></span><input type="checkbox" id="nai_import_prompts" class="ap-toggle" role="switch" checked><span class="ap-switch" aria-hidden="true"></span></label>
+                    <label class="ap-switch-row"><span><strong>제외할 태그 (UC)</strong><small>지금 입력된 내용을 바꿉니다.</small></span><input type="checkbox" id="nai_import_uc" class="ap-toggle" role="switch" checked><span class="ap-switch" aria-hidden="true"></span></label>
+                    <label class="ap-switch-row"><span><strong>캐릭터·위치</strong><small>채팅 캐릭터 대신 사용합니다.</small></span><input type="checkbox" id="nai_import_characters" class="ap-toggle" role="switch"><span class="ap-switch" aria-hidden="true"></span></label>
+                    <details class="ap-meta-detail"><summary>프롬프트 미리보기</summary><pre id="nai_metadata_prompt"></pre></details>
+                    <ul id="nai_metadata_warnings" class="ap-notices"></ul>
+                    <div class="ap-button-row"><button type="button" id="nai_metadata_apply" class="ap-button ap-primary">켜진 항목만 가져오기</button></div>
+                </div>
                 <div id="nai_imported_characters" class="ap-imported-characters" hidden>
-                    <label class="ap-switch-row"><span><strong>가져온 캐릭터 사용</strong><small>켜면 채팅에서 구성한 캐릭터 대신 사용합니다.</small></span><input class="ap-toggle" data-direct="useImportedCharacters" type="checkbox" role="switch"></label>
-                    <div id="nai_imported_character_list"></div>
-                    <button type="button" id="nai_clear_imported_characters" class="ap-icon-button" title="가져온 캐릭터 삭제" aria-label="가져온 캐릭터 삭제"><i class="fa-solid fa-trash-can" aria-hidden="true"></i></button>
+                    <label class="ap-switch-row"><span><strong>가져온 캐릭터 사용</strong><small>켜면 채팅에서 구성한 캐릭터 대신 그립니다.</small></span><input class="ap-toggle" data-direct="useImportedCharacters" type="checkbox" role="switch"><span class="ap-switch" aria-hidden="true"></span></label>
+                    <div id="nai_imported_character_list" class="ap-stack"></div>
+                    <button type="button" id="nai_clear_imported_characters" class="ap-button ap-danger">가져온 캐릭터 삭제</button>
                 </div>
+                </div>
+            </details>
+
+            <section class="ap-card">
+                <label class="ap-row">생성 방식<select id="nai_generation_mode" class="ap-input">
+                    <option value="legacy">ST 이미지 생성 확장</option>
+                    <option value="nai-diffusion-4-5-full">NovelAI V4.5 Full</option>
+                    <option value="nai-diffusion-5-full">NovelAI V5 Full</option>
+                </select></label>
+                <p id="nai_direct_status" class="ap-help ap-direct-only" role="status"></p>
+                <p class="ap-help ap-legacy-options">그림체·크기·모델은 ST의 이미지 생성 확장 설정을 따릅니다.</p>
+            </section>
+
+            <details class="ap-card ap-foldout ap-direct-only">
+                <summary><span>그림체 프롬프트<small>공통 태그, 제외할 태그, 품질</small></span><i class="fa-solid fa-chevron-down ap-chevron" aria-hidden="true"></i></summary>
+                <div class="ap-foldout-body">
+                <div class="ap-field">
+                    <div class="ap-field-head"><label for="nai_main_prompt">모든 그림에 넣을 태그</label><button type="button" class="ap-button ap-small-button" data-save-prompt="prefix" disabled>적용</button></div>
+                    <textarea id="nai_main_prompt" class="ap-input" data-direct="prefix" rows="4" placeholder="작가 태그, 채색, 조명 등" aria-describedby="nai_main_prompt_status"></textarea>
+                    <small id="nai_main_prompt_status" data-prompt-status="prefix" role="status"></small>
+                </div>
+                <div class="ap-field">
+                    <div class="ap-field-head"><label for="nai_uc_prompt">제외할 태그 (UC)</label><button type="button" class="ap-button ap-small-button" data-save-prompt="negative_prompt" disabled>적용</button></div>
+                    <textarea id="nai_uc_prompt" class="ap-input" data-direct="negative_prompt" rows="2" placeholder="그림에서 빼고 싶은 요소" aria-describedby="nai_uc_prompt_status"></textarea>
+                    <small data-medium-note hidden>Effort가 Medium이면 제외할 태그와 UC 프리셋을 쓸 수 없습니다. 빼고 싶은 것은 위 칸에 <code>-3::hat::</code>처럼 적으세요.</small>
+                    <small id="nai_uc_prompt_status" data-prompt-status="negative_prompt" role="status"></small>
+                </div>
+                <div class="ap-field-grid">
+                    <label class="ap-field">품질 태그<select class="ap-input" data-direct="quality"></select></label>
+                    <label class="ap-field">UC 프리셋<select class="ap-input" data-direct="ucPreset"><option value="heavy">Heavy</option><option value="light">Light</option><option value="humanFocus">Human focus</option><option value="furryFocus">Furry focus</option><option value="none">없음</option></select></label>
+                    <label class="ap-field">데이터셋<select class="ap-input" data-direct="dataset"><option value="anime">Anime</option><option value="furry">Furry</option><option value="background">Background</option></select></label>
+                </div>
+                </div>
+            </details>
+
+        </div>
+
+        <!-- 생성값 -->
+        <div id="tab-gen-image" class="ap-tab-panel" role="tabpanel">
+            <section class="ap-card ap-legacy-options">
+                <p class="ap-help ap-first">크기·Steps 등은 ST의 이미지 생성 확장에서 바꿉니다. 아래 추가 기능은 NovelAI를 쓰고 AutoPic 서버 플러그인을 설치한 경우에만 동작합니다.</p>
+                <label class="ap-switch-row"><span><strong>서버 플러그인 기능 사용</strong><small>색감 보정, Seed, 캐릭터 UC, 참조 이미지</small></span><input type="checkbox" id="nai_use_server_plugin" class="ap-toggle" role="switch"><span class="ap-switch" aria-hidden="true"></span></label>
+            </section>
+
+            <section class="ap-card ap-direct-only" id="nai_effort" hidden>
+                <div class="ap-title" role="heading" aria-level="3">Effort</div>
+                <div class="ap-options is-two" role="group" aria-label="Effort">
+                    <button type="button" class="ap-option" data-effort="medium" aria-pressed="false"><strong>Medium</strong><small>비용 약 42% 절약</small></button>
+                    <button type="button" class="ap-option" data-effort="high" aria-pressed="false"><strong>High</strong><small>모든 설정 사용</small></button>
+                </div>
+                <p id="nai_effort_help" class="ap-help"></p>
+            </section>
+
+            <section class="ap-card ap-direct-only">
+                <div class="ap-title-row"><div class="ap-title" role="heading" aria-level="3">크기</div><span id="nai_resolution_label" class="ap-value"></span></div>
+                <div class="ap-options ap-sizes" role="group" aria-label="그림 크기">
+                    <button type="button" class="ap-option" data-resolution="portrait" aria-pressed="false"><i class="fa-solid fa-image-portrait" aria-hidden="true"></i><strong>세로</strong><small>832 × 1216</small></button>
+                    <button type="button" class="ap-option" data-resolution="square" aria-pressed="false"><i class="fa-regular fa-square" aria-hidden="true"></i><strong>정사각형</strong><small>1024 × 1024</small></button>
+                    <button type="button" class="ap-option" data-resolution="landscape" aria-pressed="false"><i class="fa-regular fa-image" aria-hidden="true"></i><strong>가로</strong><small>1216 × 832</small></button>
+                </div>
+                <details id="nai_custom_resolution" class="ap-plain-details"><summary>직접 입력</summary>
+                    <div class="ap-size-fields"><label class="ap-field">너비<input class="ap-input" data-direct="width" type="number" min="64" max="2048" step="64"></label><button type="button" id="nai_swap_size" class="ap-icon-button" title="너비와 높이 바꾸기" aria-label="너비와 높이 바꾸기"><i class="fa-solid fa-right-left" aria-hidden="true"></i></button><label class="ap-field">높이<input class="ap-input" data-direct="height" type="number" min="64" max="2048" step="64"></label></div>
+                    <p class="ap-help">64px 단위, 한 변 최대 2048px</p>
+                </details>
+            </section>
+
+            <section class="ap-card ap-direct-only">
+                <div class="ap-title" role="heading" aria-level="3">샘플링</div>
+                <div class="ap-field-grid">
+                    <label class="ap-field">Steps<input class="ap-input" data-direct="steps" type="number" min="1" max="50" step="1"><small>그림을 다듬는 횟수</small></label>
+                    <label class="ap-field">Guidance<input class="ap-input" data-direct="scale" type="number" min="0" max="10" step="0.1"><small>프롬프트를 따르는 강도</small></label>
+                    <label class="ap-field">Sampler<select class="ap-input" data-direct="sampler"></select></label>
+                    <label class="ap-field">Noise schedule<select class="ap-input" data-direct="scheduler"></select></label>
+                </div>
+                <label class="ap-switch-row" data-feature="transparency"><span><strong>투명 배경</strong><small>배경이 없는 PNG로 만듭니다.</small></span><input class="ap-toggle" data-direct="transparent" type="checkbox" role="switch"><span class="ap-switch" aria-hidden="true"></span></label>
+                <label class="ap-switch-row" data-feature="variety"><span><strong>Variety Boost</strong><small>구도와 표현이 더 다양해집니다.</small></span><input class="ap-toggle" data-direct="variety" type="checkbox" role="switch"><span class="ap-switch" aria-hidden="true"></span></label>
+            </section>
+
+            <div id="nai_plugin_options">
+                <section class="ap-card">
+                    <div class="ap-title" role="heading" aria-level="3">색감과 Seed</div>
+                    <div class="ap-title-row"><label for="nai_cfg_rescale">Guidance Rescale</label><output id="nai_cfg_rescale_display" class="ap-value">0.00</output></div>
+                    <input type="range" id="nai_cfg_rescale" class="ap-range" min="0" max="1" step="0.01" value="0">
+                    <p class="ap-help">Guidance가 높을 때 색이 과해지는 것을 줄입니다. 0이면 꺼집니다.</p>
+                    <label class="ap-switch-row" for="nai_seed_enabled"><span><strong>Seed 고정</strong><small>같은 시작값으로 그립니다.</small></span><input type="checkbox" id="nai_seed_enabled" class="ap-toggle" role="switch"><span class="ap-switch" aria-hidden="true"></span></label>
+                    <div class="ap-inline-form"><input id="nai_seed_value" class="ap-input" type="number" min="0" max="4294967295" step="1" placeholder="비어 있으면 무작위" aria-label="Seed"><button type="button" id="nai_seed_clear_btn" class="ap-button">비우기</button></div>
+                    <label class="ap-switch-row" for="nai_character_positions_ai_choice"><span><strong>캐릭터 위치를 AI가 정하기</strong><small>끄면 캐릭터 탭에서 입력한 좌표를 씁니다.</small></span><input type="checkbox" id="nai_character_positions_ai_choice" class="ap-toggle" role="switch"><span class="ap-switch" aria-hidden="true"></span></label>
+                </section>
+
+                <section class="ap-card">
+                    <div class="ap-title" role="heading" aria-level="3">참조 이미지</div>
+                    <p id="nai_reference_unavailable" class="ap-help ap-first" hidden></p>
+                    <div id="nai_reference_controls">
+                        <div id="nai_vibe_block">
+                        <label class="ap-switch-row" for="nai_vibe_enabled"><span><strong>Vibe Transfer</strong><small>참조 이미지의 분위기를 따라갑니다.</small></span><input type="checkbox" id="nai_vibe_enabled" class="ap-toggle" role="switch"><span class="ap-switch" aria-hidden="true"></span></label>
+                        <div id="nai_vibe_options" class="ap-stack">
+                            <div id="nai_vibe_list" class="ap-stack"></div>
+                            <button type="button" id="nai_vibe_add_btn" class="ap-button"><i class="fa-solid fa-plus" aria-hidden="true"></i>Vibe 이미지 추가</button>
+                            <label class="ap-switch-row ap-direct-only"><span><strong>강도 자동 조정</strong><small>강도의 합이 1을 넘지 않게 합니다.</small></span><input class="ap-toggle" data-direct="normalizeVibes" type="checkbox" role="switch"><span class="ap-switch" aria-hidden="true"></span></label>
+                        </div>
+                        </div>
+                        <div id="nai_ref_block">
+                        <label class="ap-switch-row" for="nai_ref_enabled"><span><strong>Precise Reference</strong><small id="nai_ref_help"></small></span><input type="checkbox" id="nai_ref_enabled" class="ap-toggle" role="switch"><span class="ap-switch" aria-hidden="true"></span></label>
+                        <div id="nai_ref_options" class="ap-stack">
+                            <div id="nai_ref_list" class="ap-stack"></div>
+                            <button type="button" id="nai_ref_add_btn" class="ap-button"><i class="fa-solid fa-plus" aria-hidden="true"></i>참조 이미지 추가</button>
+                            <input type="file" id="nai_ref_file" accept="image/*" multiple hidden>
+                        </div>
+                        </div>
+                    </div>
+                </section>
             </div>
-        </details>
-    </div>
-    <div class="ap-legacy-options">
-        <p class="ap-help">ST의 이미지 생성 설정을 사용합니다. 아래 추가 기능은 NovelAI 소스와 AutoPic 서버 플러그인이 필요합니다.</p>
-        <label class="ap-switch-row"><span><strong>서버 플러그인 기능</strong><small>Rescale, 캐릭터 UC와 참조 이미지</small></span><input type="checkbox" id="nai_use_server_plugin" class="ap-toggle" role="switch"></label>
-    </div>
-    <div id="nai_plugin_options" class="ap-shared-options">
-        <div class="ap-section-heading"><div><i class="fa-solid fa-sliders" aria-hidden="true"></i><h4>세부 조정</h4></div></div>
-        <div class="nai-param-nav-container">
-            <button type="button" class="nai-param-nav-item active" data-nai-tab="nai-tab-basic"><i class="fa-solid fa-sliders" aria-hidden="true"></i>색감·Seed</button>
-            <button type="button" class="nai-param-nav-item" data-nai-tab="nai-tab-character"><i class="fa-solid fa-user-group" aria-hidden="true"></i>캐릭터</button>
-            <button type="button" class="nai-param-nav-item" data-nai-tab="nai-tab-reference"><i class="fa-regular fa-images" aria-hidden="true"></i>참조 이미지</button>
         </div>
-        <div id="nai-tab-basic" class="nai-param-tab-content active">
-            <div class="ap-slider-heading"><label for="nai_cfg_rescale">Guidance Rescale</label><output id="nai_cfg_rescale_display">0.00</output></div>
-            <input type="range" id="nai_cfg_rescale" class="neo-range-slider ap-range" min="0" max="1" step="0.01" value="0">
-            <p class="ap-help">높은 Guidance에서 색이 과해지는 현상을 줄입니다. 0은 비활성화입니다.</p>
-            <div class="ap-divider"></div>
-            <label class="ap-switch-row" for="nai_seed_enabled"><span><strong>Seed 고정</strong><small>같은 시작값으로 생성·리롤</small></span><input type="checkbox" id="nai_seed_enabled" class="ap-toggle" role="switch"></label>
-            <div class="ap-seed-field"><i class="fa-solid fa-seedling" aria-hidden="true"></i><input id="nai_seed_value" class="gen-custom-input" type="number" min="0" max="4294967295" step="1" placeholder="랜덤 Seed" aria-label="Seed"><button type="button" id="nai_seed_clear_btn" class="ap-icon-button" title="Seed 초기화" aria-label="Seed 초기화"><i class="fa-solid fa-rotate-left" aria-hidden="true"></i></button></div>
-        </div>
-        <div id="nai-tab-character" class="nai-param-tab-content">
-            <label class="ap-switch-row" for="nai_character_positions_ai_choice"><span><strong>AI가 위치 선택</strong><small>끄면 등록한 캐릭터의 좌표를 사용합니다.</small></span><input type="checkbox" id="nai_character_positions_ai_choice" class="ap-toggle" role="switch"></label>
-            <p class="ap-help">캐릭터 외형 프롬프트 탭에서 외형·UC·좌표를 관리할 수 있습니다.</p>
-        </div>
-        <div id="nai-tab-reference" class="nai-param-tab-content">
-            <p id="nai_reference_unavailable" class="ap-empty-note" hidden><i class="fa-solid fa-circle-info" aria-hidden="true"></i>V5는 현재 Vibe와 Precise Reference를 지원하지 않습니다. 저장된 V4.5 설정은 유지됩니다.</p>
-            <div id="nai_reference_controls">
-                <label class="ap-switch-row" for="nai_vibe_enabled"><span><strong>Vibe Transfer</strong><small>참조 이미지의 스타일과 분위기</small></span><input type="checkbox" id="nai_vibe_enabled" class="ap-toggle" role="switch"></label>
-                <div id="nai_vibe_options" class="ap-reference-body">
-                    <div id="nai_vibe_list"></div>
-                    <button type="button" id="nai_vibe_add_btn" class="ap-upload-button"><i class="fa-solid fa-plus" aria-hidden="true"></i>Vibe 이미지 추가</button>
-                    <label class="ap-switch-row ap-direct-only"><span><strong>강도 정규화</strong><small>강도 합계가 1을 넘지 않도록 조정</small></span><input class="ap-toggle" data-direct="normalizeVibes" type="checkbox" role="switch"></label>
-                </div>
-                <div class="ap-divider"></div>
-                <label class="ap-switch-row" for="nai_ref_enabled"><span><strong>Precise Reference</strong><small>캐릭터와 스타일을 정밀하게 참조</small></span><input type="checkbox" id="nai_ref_enabled" class="ap-toggle" role="switch"></label>
-                <div id="nai_ref_options" class="ap-reference-body">
-                    <div id="nai_ref_preview"></div>
-                    <button type="button" id="nai_ref_add_btn" class="ap-upload-button"><i class="fa-solid fa-arrow-up-from-bracket" aria-hidden="true"></i>참조 이미지 선택</button>
-                    <label class="ap-field">참조 종류<select id="nai_ref_mode" class="gen-custom-input"><option value="character&style">Character &amp; Style</option><option value="character">Character</option><option value="style">Style</option></select></label>
-                    <div class="ap-slider-heading"><label for="nai_ref_strength">Strength</label><output id="nai_ref_strength_display">1.00</output></div><input type="range" id="nai_ref_strength" class="neo-range-slider ap-range" min="0" max="1" step="0.01" value="1">
-                    <div class="ap-slider-heading"><label for="nai_ref_fidelity">Fidelity</label><output id="nai_ref_fidelity_display">1.00</output></div><input type="range" id="nai_ref_fidelity" class="neo-range-slider ap-range" min="0" max="1" step="0.01" value="1">
-                    <p class="ap-help">참조 1장당 생성마다 5 Anlas 추가 · Vibe와 동시 사용 불가</p>
-                </div>
-            </div>
-        </div>
-    </div>
-    <footer class="ap-studio-footer ap-direct-only"><i class="fa-solid fa-circle-info" aria-hidden="true"></i><span>설정은 모델별로 저장됩니다. 직접 생성에는 AutoPic 서버 플러그인이 필요합니다.</span></footer>
-</div>
-</div>
-        <div id="tab-gen-templates" class="image-gen-tab-content">
-			<div class="image-gen-card">
-				<h3 class="gen-section-title">기본 프롬프트 템플릿</h3>
-				<p style="font-size: 0.82rem; color: #ff9f43; margin-top: 9px; margin-bottom: 20px; line-height: 1.4;">
-					<i class="fa-solid fa-circle-info"></i> <b>참고:</b> 수정 후 <b>저장</b> 버튼을 누르면 기존 내용에 덮어씌워집니다. <b>+</b> 버튼은 새 템플릿을 적기 위해 창을 비웁니다.
-				</p>
-				
-				<div class="flex-container flexnowrap" style="align-items: center; margin-bottom: 25px; gap: 8px; margin-top: 10px;">
-					<select id="prompt_preset_select" class="gen-custom-input" style="flex: 1;">
-						<option value="" id="preset_default_option">-- 템플릿 선택 --</option>
-					</select>
-                    <button id="add_new_prompt_preset" class="gen-btn gen-btn-dark" title="새 템플릿 추가 (입력창 비우기)">
-						<i class="fa-solid fa-plus"></i>
-					</button>
-                    <button id="rename_prompt_preset" class="gen-btn gen-btn-gray" title="이름 수정">
-						<i class="fa-solid fa-pen-to-square"></i>
-					</button>
-					<button id="save_prompt_preset" class="gen-btn gen-btn-blue" title="저장 (덮어씌우기/새로저장)">
-						<i class="fa-solid fa-floppy-disk"></i>
-					</button>
-					<button id="delete_prompt_preset" class="gen-btn gen-btn-red" title="삭제">
-						<i class="fa-solid fa-trash"></i>
-					</button>
-				</div>
-				<div>
-					<div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
-					<label style="font-size:0.85rem; font-weight:bold; color: #4a90e2; margin:0;">프롬프트 내용</label>
-						<span id="prompt_edit_status" style="font-size:0.75rem; padding: 2px 8px; border-radius: 4px; background: var(--ap-bg-item); color: var(--ap-text-vague);">
-							전역 설정 편집 중
-						</span>
-					</div>
-					<textarea id="prompt_injection_text" class="gen-custom-input" rows="10" placeholder="AI에게 이미지 태그 생성을 지시하는 프롬프트를 입력하세요."></textarea>
-                </div>
-            </div>
-            <details class="ap-template-disclosure">
-                <summary>옷차림·수동 생성 템플릿</summary>
-                <div class="image-gen-card ap-template-card" id="autopic_outfit_template_card">
-                    <h3 class="gen-section-title">옷차림 프롬프트 템플릿</h3>
-                    <p class="ap-help" id="autopic_outfit_template_help">캐릭터에 등록한 기본 의상을 AI가 장면에 맞게 해석하고 반영하는 지시문입니다. 자동 생성과 수동 생성에 함께 적용됩니다. 기존 템플릿의 의상 관련 지시와 다르면 이 내용을 우선합니다.</p>
-                    <textarea id="autopic_outfit_template" class="gen-custom-input" rows="7" aria-label="옷차림 프롬프트 템플릿" aria-describedby="autopic_outfit_template_help"></textarea>
-                    <div class="ap-template-actions">
-                        <button id="autopic_outfit_template_save" type="button" class="gen-btn gen-btn-dark"><i class="fa-solid fa-save" aria-hidden="true"></i> 저장</button>
-                        <button id="autopic_outfit_template_reset" type="button" class="gen-btn gen-btn-dark">기본 지시문 복원</button>
+
+        <!-- 캐릭터 -->
+        <div id="tab-gen-character" class="ap-tab-panel" role="tabpanel">
+            <section class="ap-card" id="character_prompts_section">
+                <div class="ap-title-row">
+                    <div class="ap-title" role="heading" aria-level="3">캐릭터 외형</div>
+                    <div class="ap-button-row">
+                        <button id="add_char_prompt_btn" type="button" class="ap-button ap-primary"><i class="fa-solid fa-plus" aria-hidden="true"></i>추가</button>
                     </div>
                 </div>
-                <div class="image-gen-card ap-template-card">
-                    <h3 class="gen-section-title">수동 생성 전용 지시문</h3>
-                    <p class="ap-help" id="autopic_manual_template_help">수동 생성 버튼에서만 사용합니다. 장면 요청, 개수, 위치, 선택한 대화는 실행할 때 자동으로 덧붙입니다. 자동 생성 템플릿과 별도로 저장됩니다.</p>
-                    <textarea id="autopic_manual_template" class="gen-custom-input" rows="9" aria-label="수동 생성 전용 지시문" aria-describedby="autopic_manual_template_help"></textarea>
-                    <div class="ap-template-actions">
-                        <button id="autopic_manual_template_save" type="button" class="gen-btn gen-btn-dark"><i class="fa-solid fa-save" aria-hidden="true"></i> 저장</button>
-                        <button id="autopic_manual_template_reset" type="button" class="gen-btn gen-btn-dark">기본 지시문 복원</button>
+                <p class="ap-help">지금 대화 중인 캐릭터 카드에 저장됩니다. AI는 이름과 기본 의상만 보고, 외형 태그는 그림을 만들 때 오토픽이 붙입니다.</p>
+                <div id="autopic_old_persona" class="ap-help" hidden><span></span> <button id="autopic_move_persona" type="button" class="ap-text-button">이 봇으로 옮기기</button></div>
+                <button id="autopic_tag_character" type="button" class="ap-button ap-wide" disabled><i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true"></i>AI로 외형 태그 뽑기</button>
+                <button id="autopic_appearance_image" type="button" class="ap-button ap-wide" disabled><i class="fa-solid fa-image" aria-hidden="true"></i>그림에서 외형 가져오기</button>
+                <input type="file" id="autopic_appearance_image_file" accept="image/png,image/webp,image/jpeg,.png,.webp,.jpg,.jpeg" hidden>
+                <div class="ap-list-tools">
+                    <button id="add_char_folder_btn" type="button" class="ap-text-button" disabled><i class="fa-solid fa-folder-plus" aria-hidden="true"></i>새 폴더</button>
+                    <button id="import_char_prompts_btn" type="button" class="ap-text-button" disabled><i class="fa-solid fa-file-import" aria-hidden="true"></i>가져오기</button>
+                    <button id="export_char_prompts_btn" type="button" class="ap-text-button" disabled><i class="fa-solid fa-file-export" aria-hidden="true"></i>내보내기</button>
+                </div>
+                <input id="autopic_character_prompt_file" type="file" accept=".json,application/json" hidden>
+                <div id="char_prompts_list" class="ap-stack"></div>
+            </section>
+            <details class="ap-card ap-foldout" id="gen-storage-details">
+                <summary><span>저장된 캐릭터 데이터<small>지운 캐릭터의 남은 데이터도 여기서 정리합니다.</small></span><i class="fa-solid fa-chevron-down ap-chevron" aria-hidden="true"></i></summary>
+                <div class="ap-foldout-body"><div id="gen-storage-mgmt-list-container" class="ap-list"></div></div>
+            </details>
+        </div>
+
+        <!-- 지시문 -->
+        <div id="tab-gen-templates" class="ap-tab-panel" role="tabpanel">
+            <section class="ap-card">
+                <label class="ap-switch-row" for="prompt_injection_enabled"><span><strong>AI에게 지시문 보내기</strong><small>끄면 AI가 그림 태그를 만들지 않아 자동 생성이 되지 않습니다.</small></span><input type="checkbox" id="prompt_injection_enabled" class="ap-toggle" role="switch"><span class="ap-switch" aria-hidden="true"></span></label>
+                <div class="ap-title-row"><label for="prompt_preset_select">지시문 템플릿</label><span id="prompt_edit_status" class="ap-chip"></span></div>
+                <select id="prompt_preset_select" class="ap-input"></select>
+                <textarea id="prompt_injection_text" class="ap-input" rows="10" placeholder="AI에게 그림 태그를 만들라고 지시하는 내용" aria-label="지시문 내용"></textarea>
+                <div class="ap-button-row ap-tools">
+                    <button id="save_prompt_preset" type="button" class="ap-button ap-primary">저장</button>
+                    <button id="add_new_prompt_preset" type="button" class="ap-button">새 템플릿</button>
+                    <button id="rename_prompt_preset" type="button" class="ap-button">이름 변경</button>
+                    <button id="delete_prompt_preset" type="button" class="ap-button ap-danger">삭제</button>
+                </div>
+                <p class="ap-help">수정한 내용은 바로 쓰입니다. ‘저장’을 누르면 템플릿에도 남습니다.</p>
+            </section>
+
+            <section class="ap-card">
+                <div class="ap-title" role="heading" aria-level="3">캐릭터별 지시문</div>
+                <div id="gen-char-link-info-area" class="ap-help ap-first"></div>
+                <div class="ap-button-row">
+                    <button id="gen-save-char-link-btn" type="button" class="ap-button">이 캐릭터에 위 템플릿 연결</button>
+                    <button id="gen-remove-char-link-btn" type="button" class="ap-button">연결 해제</button>
+                </div>
+                <details class="ap-plain-details" id="gen-linked-details"><summary>연결된 캐릭터 보기</summary><div id="gen-linked-char-list-container" class="ap-list"></div></details>
+            </section>
+
+            <details class="ap-card ap-foldout">
+                <summary><span>수동 생성<small>메시지의 그리기 버튼에서 쓰는 지시문</small></span><i class="fa-solid fa-chevron-down ap-chevron" aria-hidden="true"></i></summary>
+                <div class="ap-foldout-body">
+                    <div class="ap-field">
+                        <label for="autopic_manual_template">수동 생성 지시문</label>
+                        <textarea id="autopic_manual_template" class="ap-input" rows="8"></textarea>
+                        <div class="ap-button-row"><button id="autopic_manual_template_save" type="button" class="ap-button">저장</button><button id="autopic_manual_template_reset" type="button" class="ap-button">기본값으로</button></div>
                     </div>
-                    <div class="ap-template-field ap-manual-preset" id="autopic_manual_preset">
-                        <label class="gen-checkbox-label" for="autopic_manual_preset_enabled">
-                            <input id="autopic_manual_preset_enabled" type="checkbox" aria-controls="autopic_manual_preset_fields">
-                            <span>ST 프리셋 지시문 함께 사용</span>
-                        </label>
-                        <p class="ap-help">켜면 수동 생성 지시문과 선택한 프리셋 항목은 기본으로 System, 대상 본문과 장면 요청은 User로 보냅니다.</p>
-                        <div id="autopic_manual_preset_fields" hidden>
-                            <div class="ap-manual-preset-grid">
-                                <label for="autopic_manual_preset_name">ST 프리셋
-                                    <select id="autopic_manual_preset_name" class="gen-custom-input"></select>
-                                </label>
-                                <label for="autopic_manual_preset_item">프리셋 지시문
-                                    <select id="autopic_manual_preset_item" class="gen-custom-input"></select>
-                                </label>
+                    <div class="ap-field">
+                        <label for="autopic_manual_placement_free">자유 배치 지시문</label>
+                        <textarea id="autopic_manual_placement_free" class="ap-input" rows="5"></textarea>
+                        <div class="ap-button-row"><button id="autopic_manual_placement_free_save" type="button" class="ap-button">저장</button><button id="autopic_manual_placement_free_reset" type="button" class="ap-button">기본값으로</button></div>
+                    </div>
+                    <div class="ap-field">
+                        <label for="autopic_manual_placement_bottom">메시지 하단 배치 지시문</label>
+                        <textarea id="autopic_manual_placement_bottom" class="ap-input" rows="3"></textarea>
+                        <div class="ap-button-row"><button id="autopic_manual_placement_bottom_save" type="button" class="ap-button">저장</button><button id="autopic_manual_placement_bottom_reset" type="button" class="ap-button">기본값으로</button></div>
+                    </div>
+                    <div id="autopic_manual_preset">
+                        <label class="ap-switch-row" for="autopic_manual_preset_enabled"><span><strong>ST 프리셋 항목 함께 보내기</strong><small>선택한 Chat Completion 프리셋의 항목 하나를 덧붙입니다.</small></span><input id="autopic_manual_preset_enabled" type="checkbox" class="ap-toggle" role="switch" aria-controls="autopic_manual_preset_fields"><span class="ap-switch" aria-hidden="true"></span></label>
+                        <div id="autopic_manual_preset_fields" class="ap-stack" hidden>
+                            <div class="ap-field-grid">
+                                <label class="ap-field" for="autopic_manual_preset_name">ST 프리셋<select id="autopic_manual_preset_name" class="ap-input"></select></label>
+                                <label class="ap-field" for="autopic_manual_preset_item">프리셋 항목<select id="autopic_manual_preset_item" class="ap-input"></select></label>
                             </div>
-                            <p class="ap-help">선택은 즉시 저장되며, 생성할 때 프리셋 항목의 현재 내용을 사용합니다.</p>
-                            <details class="ap-manual-role-settings">
-                                <summary>전송 역할 변경</summary>
-                                <div class="ap-manual-preset-grid">
-                                    <label>수동 생성 지시문
-                                        <select class="gen-custom-input" data-manual-role="instruction">
-                                            <option value="system">System</option>
-                                            <option value="user">User</option>
-                                            <option value="assistant">AI Assistant</option>
-                                        </select>
-                                    </label>
-                                    <label>선택한 ST 프리셋 지시문
-                                        <select id="autopic_manual_preset_role" class="gen-custom-input" data-manual-role="preset">
-                                            <option value="system">System</option>
-                                            <option value="user">User</option>
-                                            <option value="assistant">AI Assistant</option>
-                                        </select>
-                                    </label>
-                                    <label>대상 본문과 장면 요청
-                                        <select class="gen-custom-input" data-manual-role="task">
-                                            <option value="system">System</option>
-                                            <option value="user" selected>User</option>
-                                            <option value="assistant">AI Assistant</option>
-                                        </select>
-                                    </label>
+                            <details class="ap-plain-details"><summary>전송 역할 바꾸기</summary>
+                                <div class="ap-field-grid">
+                                    <label class="ap-field">수동 생성 지시문<select class="ap-input" data-manual-role="instruction"><option value="system">System</option><option value="user">User</option><option value="assistant">Assistant</option></select></label>
+                                    <label class="ap-field">프리셋 항목<select id="autopic_manual_preset_role" class="ap-input" data-manual-role="preset"><option value="system">System</option><option value="user">User</option><option value="assistant">Assistant</option></select></label>
+                                    <label class="ap-field">본문과 장면 요청<select class="ap-input" data-manual-role="task"><option value="system">System</option><option value="user" selected>User</option><option value="assistant">Assistant</option></select></label>
                                 </div>
                             </details>
                         </div>
                     </div>
                 </div>
-                <div class="image-gen-card ap-template-card">
-                    <h3 class="gen-section-title">수동 생성 삽화 배치 지시문</h3>
-                    <p class="ap-help">수동 생성 창에서 고른 배치 방식의 지시문을 사용합니다. 문단 번호와 출력 형식은 자동으로 안내합니다.</p>
-                    <div class="ap-template-field">
-                        <label for="autopic_manual_placement_free">자유 배치</label>
-                        <p class="ap-help" id="autopic_manual_placement_free_help">삽화를 어느 문단 뒤에 넣을지 정하는 기준입니다. 본문에 빈 줄로 구분된 문단이 여러 개 있으면 중간에 배치할 수 있습니다.</p>
-                        <textarea id="autopic_manual_placement_free" class="gen-custom-input" rows="5" aria-describedby="autopic_manual_placement_free_help"></textarea>
-                        <div class="ap-template-actions">
-                            <button id="autopic_manual_placement_free_save" type="button" class="gen-btn gen-btn-dark">자유 배치 저장</button>
-                            <button id="autopic_manual_placement_free_reset" type="button" class="gen-btn gen-btn-dark">기본값 복원</button>
-                        </div>
-                    </div>
-                    <div class="ap-template-field">
-                        <label for="autopic_manual_placement_bottom">메시지 하단</label>
-                        <p class="ap-help" id="autopic_manual_placement_bottom_help">하단에 넣을 삽화의 순서를 정하는 기준입니다.</p>
-                        <textarea id="autopic_manual_placement_bottom" class="gen-custom-input" rows="4" aria-describedby="autopic_manual_placement_bottom_help"></textarea>
-                        <div class="ap-template-actions">
-                            <button id="autopic_manual_placement_bottom_save" type="button" class="gen-btn gen-btn-dark">하단 배치 저장</button>
-                            <button id="autopic_manual_placement_bottom_reset" type="button" class="gen-btn gen-btn-dark">기본값 복원</button>
-                        </div>
-                    </div>
+            </details>
+
+            <details class="ap-card ap-foldout">
+                <summary><span>옷차림 지시문<small>기본 의상을 장면에 맞게 바꾸는 기준</small></span><i class="fa-solid fa-chevron-down ap-chevron" aria-hidden="true"></i></summary>
+                <div class="ap-foldout-body">
+                    <textarea id="autopic_outfit_template" class="ap-input" rows="7" aria-label="옷차림 지시문"></textarea>
+                    <div class="ap-button-row"><button id="autopic_outfit_template_save" type="button" class="ap-button">저장</button><button id="autopic_outfit_template_reset" type="button" class="ap-button">기본값으로</button></div>
+                    <p class="ap-help">자동 생성과 수동 생성에 모두 쓰이며, 다른 템플릿의 의상 지시보다 우선합니다.</p>
                 </div>
             </details>
-            <div class="image-gen-card" id="character_prompts_section">
-                <div class="ap-character-prompt-header">
-                    <h3 class="gen-section-title">👤 캐릭터 외형 프롬프트</h3>
-                    <div class="ap-character-prompt-actions">
-                        <button id="export_char_prompts_btn" type="button" class="gen-btn gen-btn-dark ap-character-file-button" title="JSON 내보내기" aria-label="JSON 내보내기" disabled><i class="fa-solid fa-file-export" aria-hidden="true"></i></button>
-                        <button id="import_char_prompts_btn" type="button" class="gen-btn gen-btn-dark ap-character-file-button" title="JSON 가져오기" aria-label="JSON 가져오기" disabled><i class="fa-solid fa-file-import" aria-hidden="true"></i></button>
-                        <button id="add_char_prompt_btn" type="button" class="gen-btn gen-btn-dark"><i class="fa-solid fa-plus" aria-hidden="true"></i> 추가</button>
-                    </div>
+
+            <details class="ap-card ap-foldout">
+                <summary><span>외형 뽑기 지시문<small>캐릭터 탭의 ‘AI로 외형 태그 뽑기’에서 씁니다.</small></span><i class="fa-solid fa-chevron-down ap-chevron" aria-hidden="true"></i></summary>
+                <div class="ap-foldout-body">
+                    <textarea id="autopic_tagging_template" class="ap-input" rows="12" aria-label="외형 뽑기 지시문"></textarea>
+                    <div class="ap-button-row"><button id="autopic_tagging_save" type="button" class="ap-button">저장</button><button id="autopic_tagging_reset" type="button" class="ap-button">기본값으로</button></div>
+                    <p class="ap-help">답변 형식은 오토픽이 따로 붙이므로 여기에는 태그를 고르는 기준만 적으면 됩니다. 연결 프로필은 외형 뽑기 창에서 고릅니다.</p>
                 </div>
-                <p class="ap-help">등록된 캐릭터는 <code>&lt;apchar ref="이름"&gt;</code>으로 불러옵니다. 토글을 끄면 해당 캐릭터는 비활성화됩니다. 각 캐릭터의 기본 의상은 아래에서 입력하고, 이를 반영하는 공통 지시문은 위 옷차림 템플릿에서 수정하세요.</p>
-                <input id="autopic_character_prompt_file" type="file" accept=".json,application/json" hidden>
-                <div id="char_prompts_list" style="display:flex; flex-direction:column; gap:15px;"></div>
-                <p class="ap-help"><code>{autopic_charN}</code>은 구버전 템플릿용입니다. 활성화한 캐릭터의 외형 프롬프트로 치환됩니다.</p>
-            </div>
+            </details>
+
+            <details class="ap-card ap-foldout">
+                <summary><span>고급<small>지시문을 넣는 위치, 예전 태그 형식</small></span><i class="fa-solid fa-chevron-down ap-chevron" aria-hidden="true"></i></summary>
+                <div class="ap-foldout-body">
+                    <div class="ap-field-grid">
+                        <label class="ap-field">역할<select id="prompt_injection_position" class="ap-input"><option value="deep_system">System (권장)</option><option value="deep_user">User</option><option value="deep_assistant">Assistant</option></select></label>
+                        <label class="ap-field">깊이<input id="prompt_injection_depth" class="ap-input" type="number" min="0" max="100"><small>0은 맨 앞, 1부터는 끝에서 몇 번째 앞</small></label>
+                    </div>
+                    <label class="ap-field">예전 태그 추출 정규식<textarea id="prompt_injection_regex" class="ap-input" rows="2"></textarea><small>구버전 <code>&lt;pic prompt="..."&gt;</code> 전용입니다. <code>&lt;autopic&gt;</code>에는 쓰이지 않습니다.</small></label>
+                    <p class="ap-help">구버전 템플릿의 <code>{autopic_char1}</code> 자리에는 켜져 있는 캐릭터의 외형 태그가, <code>{autopic_user}</code> 자리에는 내 페르소나와 이름이 같은 캐릭터의 외형 태그가 들어갑니다.</p>
+                </div>
+            </details>
         </div>
-
-        <div id="tab-gen-linking" class="image-gen-tab-content">
-			<div class="image-gen-card">
-				<h3 class="gen-section-title">🔗 캐릭터별 프롬프트 연동</h3>
-				<p style="font-size: 0.85rem; color: var(--ap-text-vague); margin-bottom: 15px; line-height: 1.4;">
-					특정 캐릭터에게 특화된 프롬프트 템플릿을 지정할 수 있습니다.
-				</p>
-				
-				<div style="background: var(--ap-bg-input); padding: 15px; border-radius: 10px; border: 1px solid var(--ap-border); margin-bottom: 15px;">
-					<div id="gen-char-link-info-area" style="font-size: 0.9rem; line-height: 1.6; color: var(--ap-text);">
-						캐릭터 정보를 불러오는 중...
-					</div>
-				</div>
-
-				<div class="flex-container flexGap10">
-					<button id="gen-save-char-link-btn" class="gen-btn gen-btn-blue flex2" style="height: 42px; font-weight: bold;">
-						<i class="fa-solid fa-link"></i> 현재 캐릭터에 연동
-					</button>
-					<button id="gen-remove-char-link-btn" class="gen-btn gen-btn-gray flex1" style="height: 42px;">
-						연동 해제
-					</button>
-				</div>
-				<div style="margin-top: 25px; border-top: 1px solid var(--ap-border); padding-top: 20px;">
-					<h3 class="gen-section-title">💾 저장된 데이터 관리</h3>
-					<p style="font-size: 0.8rem; color: var(--ap-text-vague); margin-bottom: 12px;">
-						캐릭터별로 저장된 외형 프롬프트 및 연동 정보를 관리합니다. 삭제된 캐릭터의 잔여 데이터도 여기서 지울 수 있습니다.
-					</p>
-					<button id="gen-open-storage-mgmt-btn" class="gen-btn gen-btn-dark" style="width: 100%; justify-content: center; background: var(--ap-bg-input) !important;">
-						📂 저장된 캐릭터 데이터 목록 보기
-					</button>
-					<div id="gen-storage-mgmt-list-container" style="display: none; margin-top: 10px; max-height: 300px; overflow-y: auto; border: 1px solid var(--ap-border); border-radius: 8px; background: var(--ap-bg-input);">
-						<!-- 여기에 JS로 리스트 생성 -->
-					</div>
-				</div>
-
-				<div style="margin-top: 15px;">
-					<button id="gen-toggle-linked-list-btn" class="gen-btn gen-btn-dark" style="width: 100%; justify-content: center; background: var(--ap-bg-input) !important;">
-						📋 연동된 캐릭터 목록 확인
-					</button>
-					<div id="gen-linked-char-list-container" style="display: none; margin-top: 10px; max-height: 250px; overflow-y: auto; border: 1px solid var(--ap-border); border-radius: 8px; background: var(--ap-bg-input);">
-						<!-- 여기에 JS로 리스트 생성 -->
-					</div>
-				</div>
-			</div>
-		</div>
     </div>
 </div>
-
-<style>
-/* 1. 테마별 색상 변수 정의 */
-#autopic_settings_container.theme-dark {
-    --ap-accent: #4a90e2;
-    --ap-bg-main: #1a1a1c;
-    --ap-bg-card: #252529;
-    --ap-bg-input: #121214;
-    --ap-bg-item: rgba(0, 0, 0, 0.2); /* 어두운 배경용 아이템 박스 */
-    --ap-text: #ffffff;
-    --ap-text-vague: #888888;
-    --ap-border: #333336;
-    --ap-input-border: #444448;
-}
-
-#autopic_settings_container.theme-light {
-    --ap-accent: #4a90e2;
-    --ap-bg-main: #f2f2f2;
-    --ap-bg-card: #ffffff;
-    --ap-bg-input: #f9f9f9;
-    --ap-bg-item: rgba(0, 0, 0, 0.05); /* 밝은 배경용 아이템 박스 */
-    --ap-text: #2c3e50;
-    --ap-text-vague: #7f8c8d;
-    --ap-border: #dcdde1;
-    --ap-input-border: #bdc3c7;
-}
-
-#autopic_settings_container.theme-pink {
-    --ap-accent: #ff85a2;
-    --ap-bg-main: #fff5f7;
-    --ap-bg-card: #ffffff;
-    --ap-bg-input: #fff0f3;
-    --ap-bg-item: #ffe4e9; /* 벚꽃핑크 테마에 어울리는 부드러운 분홍색 박스 */
-    --ap-text: #5d2a42;
-    --ap-text-vague: #a67c8e;
-    --ap-border: #ffcad4;
-    --ap-input-border: #ffb7c5;
-}
-
-/* 2. 캐릭터 외형 프롬프트 리스트 높이 제한 및 스크롤 */
-#char_prompts_list {
-    display: flex;
-    flex-direction: column;
-    gap: 15px;
-    max-height: 500px; /* 높이 제한 약간 상향 */
-    overflow-y: auto;
-    padding-right: 8px;
-    border: 1px solid transparent;
-}
-
-/* 스크롤바 커스텀 */
-#char_prompts_list::-webkit-scrollbar {
-    width: 6px;
-}
-#char_prompts_list::-webkit-scrollbar-thumb {
-    background: var(--ap-border);
-    border-radius: 10px;
-}
-
-.char-prompt-input {
-    min-height: 60px; /* 기본 최소 높이 설정 */
-    resize: vertical; /* 사용자가 세로 크기를 조절할 수 있도록 허용 */
-    width: 100%;
-}
-
-
-/* 3. 연동된 캐릭터 목록 아이템 디자인 (UI 깨짐 수정) */
-.gen-linked-item {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 12px 15px;
-    border-bottom: 1px solid var(--ap-border);
-    background-color: var(--ap-bg-card);
-    gap: 10px;
-}
-
-.gen-linked-item:last-child {
-    border-bottom: none;
-}
-
-.gen-linked-item:hover {
-    background-color: var(--ap-bg-input);
-}
-
-/* 나머지 기존 스타일 유지 */
-#autopic_settings_container .theme-selection-container { display: flex; gap: 15px; padding: 5px 0; padding-top: 10px; }
-#autopic_settings_container .theme-dot {
-    width: 16px; height: 16px; border-radius: 50%; cursor: pointer;
-    border: 2px solid transparent; transition: all 0.2s; box-shadow: 0 2px 4px rgba(0,0,0,0.2);
-}
-#autopic_settings_container .theme-dot:hover { transform: scale(1.1); }
-#autopic_settings_container .theme-dot.active { border-color: var(--ap-accent); transform: scale(1.1); }
-#autopic_settings_container .theme-dot.dark { background-color: #1a1a1c; }
-#autopic_settings_container .theme-dot.light { background-color: #ffffff; border: 1px solid #ddd; }
-#autopic_settings_container .theme-dot.pink { background-color: #ffb7c5; }
-
-#autopic_settings_container .inline-drawer-content {
-    background-color: var(--ap-bg-main) !important;
-    color: var(--ap-text) !important;
-}
-
-#autopic_settings_container .image-gen-nav-container {
-    display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 20px; padding-bottom: 5px;
-    border-bottom: 2px solid var(--ap-border);
-}
-
-#autopic_settings_container .image-gen-nav-item {
-    padding: 10px 8px; cursor: pointer; font-weight: 600; 
-    color: var(--ap-text-vague); border-radius: 8px 8px 0 0; 
-    transition: all 0.2s ease; white-space: nowrap; font-size: 0.8rem; 
-    background-color: var(--ap-bg-card); flex: 1; min-width: 70px;
-    text-align: center; overflow: hidden; text-overflow: ellipsis; 
-}
-
-#autopic_settings_container .image-gen-nav-item:hover { background-color: var(--ap-border); color: var(--ap-text); }
-#autopic_settings_container .image-gen-nav-item.active { background-color: var(--ap-accent); color: #ffffff; }
-
-#autopic_settings_container .nai-param-nav-container {
-    display: flex;
-    gap: 5px;
-    margin-bottom: 16px;
-    padding-bottom: 5px;
-    border-bottom: 1px solid var(--ap-border);
-}
-
-#autopic_settings_container .nai-param-nav-item {
-    flex: 1;
-    min-width: 0;
-    padding: 8px 6px;
-    cursor: pointer;
-    text-align: center;
-    color: var(--ap-text-vague);
-    background-color: var(--ap-bg-card);
-    border-radius: 8px 8px 0 0;
-    font-size: 0.78rem;
-    font-weight: 600;
-    transition: all 0.2s ease;
-}
-
-#autopic_settings_container .nai-param-nav-item:hover {
-    background-color: var(--ap-border);
-    color: var(--ap-text);
-}
-
-#autopic_settings_container .nai-param-nav-item.active {
-    background-color: var(--ap-accent);
-    color: #ffffff;
-}
-
-#autopic_settings_container .nai-param-tab-content {
-    display: none;
-}
-
-#autopic_settings_container .nai-param-tab-content.active {
-    display: block;
-    animation: fadeInGen 0.2s ease-out;
-}
-
-#autopic_settings_container .image-gen-card {
-    background-color: var(--ap-bg-card); padding: 22px; border-radius: 12px;
-    border: 1px solid var(--ap-border); margin-bottom: 20px;
-}
-
-#autopic_settings_container .gen-section-title {
-    font-size: 1.05rem; font-weight: bold; margin-bottom: 22px; color: var(--ap-accent);
-    display: flex; align-items: center; gap: 10px; border: none; margin-top: 0;
-}
-
-#autopic_settings_container .gen-section-title::after { content: ""; flex-grow: 1; height: 1px; background: var(--ap-border); }
-
-#autopic_settings_container .gen-custom-input {
-    background-color: var(--ap-bg-input) !important;
-    color: var(--ap-text) !important;
-    border: 1px solid var(--ap-input-border) !important;
-    border-radius: 8px !important; padding: 8px 12px !important;
-    font-size: 0.9rem !important; outline: none !important; box-sizing: border-box;
-	
-}
-
-#autopic_settings_container select.gen-custom-input {
-    appearance: none !important; -webkit-appearance: none !important;
-    background-image: url("data:image/svg+xml;charset=US-ASCII,%3Csvg%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%20width%3D%2224%22%20height%3D%2224%22%20viewBox%3D%220%200%2024%2024%22%20fill%3D%22none%22%20stroke%3D%22%23cccccc%22%20stroke-width%3D%222%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%3E%3Cpolyline%20points%3D%226%209%2012%2015%2018%209%22%3E%3C/polyline%3E%3C/svg%3E") !important;
-    background-repeat: no-repeat !important; background-position: right 10px center !important;
-    background-size: 16px !important; padding-right: 40px !important;
-}
-
-#autopic_settings_container .gen-custom-input:focus { border-color: var(--ap-accent) !important; box-shadow: 0 0 0 2px rgba(74, 144, 226, 0.3); }
-
-#autopic_settings_container .gen-btn {
-    display: inline-flex; align-items: center; justify-content: center; gap: 8px;
-    padding: 8px 16px; border-radius: 8px; border: none; cursor: pointer;
-    font-size: 0.85rem; transition: filter 0.2s, transform 0.1s; color: #ffffff !important;
-}
-
-#autopic_settings_container .gen-btn-blue { background-color: var(--ap-accent) !important; }
-#autopic_settings_container .gen-btn-red { background-color: #eb4d4b !important; }
-#autopic_settings_container .gen-btn-gray { background-color: #4b4b4e !important; }
-#autopic_settings_container .gen-btn-dark { background-color: var(--ap-bg-input) !important; border: 1px solid var(--ap-border) !important; color: var(--ap-text) !important; }
-
-#autopic_settings_container .gen-checkbox-label { display: flex; align-items: center; gap: 12px; cursor: pointer; font-size: 0.95rem; color: var(--ap-text); }
-#autopic_settings_container .gen-checkbox-label input[type="checkbox"] {
-    appearance: none; -webkit-appearance: none; width: 20px; height: 20px;
-    border: 2px solid var(--ap-accent); border-radius: 4px; background-color: var(--ap-bg-input);
-    position: relative;
-}
-#autopic_settings_container .gen-checkbox-label input[type="checkbox"]:checked { background-color: var(--ap-accent); }
-#autopic_settings_container .gen-checkbox-label input[type="checkbox"]:checked::after { content: '✔'; position: absolute; color: white; font-size: 14px; left: 50%; top: 50%; transform: translate(-50%, -50%); }
-
-#autopic_settings_container .image-gen-tab-content { display: none; }
-#autopic_settings_container .image-gen-tab-content.active { display: block; animation: fadeInGen 0.3s ease-out; }
-#autopic_settings_container #tab-gen-templates textarea.gen-custom-input { width: 100%; max-width: 100%; box-sizing: border-box; }
-#autopic_settings_container .ap-template-disclosure { margin-bottom: 20px; }
-#autopic_settings_container .ap-template-disclosure > summary {
-    display: list-item;
-    padding: 12px 16px;
-    border: 1px solid var(--ap-border);
-    border-radius: 10px;
-    background: var(--ap-bg-card);
-    color: var(--ap-text);
-    font-weight: 600;
-    cursor: pointer;
-}
-#autopic_settings_container .ap-template-disclosure[open] > summary { margin-bottom: 12px; }
-#autopic_settings_container .ap-template-disclosure > .image-gen-card:last-child { margin-bottom: 0; }
-#autopic_settings_container .ap-template-card > .gen-section-title { margin: 0 0 6px; }
-#autopic_settings_container .ap-template-card .ap-help { margin: 0; line-height: 1.6; }
-#autopic_settings_container .ap-template-card textarea.gen-custom-input { display: block; margin: 14px 0 0; }
-#autopic_settings_container .ap-template-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
-#autopic_settings_container .ap-character-prompt-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
-#autopic_settings_container .ap-character-prompt-header > .gen-section-title { margin: 0; min-width: 0; overflow-wrap: anywhere; }
-#autopic_settings_container .ap-character-prompt-actions { display: flex; flex: 0 0 auto; flex-wrap: nowrap; align-items: center; gap: 6px; white-space: nowrap; }
-#autopic_settings_container .ap-character-prompt-actions > .gen-btn { flex: 0 0 auto; box-sizing: border-box; min-height: 36px; padding: 6px 9px; }
-#autopic_settings_container .ap-character-prompt-actions > .ap-character-file-button { width: 36px; padding: 0; }
-#autopic_settings_container .ap-template-field { margin-top: 20px; }
-#autopic_settings_container .ap-template-field + .ap-template-field { margin-top: 24px; }
-#autopic_settings_container .ap-template-field > label { display: block; margin: 0 0 4px; font-weight: 600; }
-#autopic_settings_container .ap-manual-preset { border-top: 1px solid var(--ap-border); padding-top: 14px; }
-#autopic_settings_container .ap-manual-preset > .gen-checkbox-label { display: flex; }
-#autopic_settings_container .ap-manual-preset [hidden] { display: none !important; }
-#autopic_settings_container .ap-manual-preset-grid { display: flex; flex-wrap: wrap; gap: 10px; margin: 14px 0 8px; }
-#autopic_settings_container .ap-manual-preset-grid > label { flex: 1 1 10rem; min-width: 0; }
-#autopic_settings_container .ap-manual-preset select { display: block; width: 100%; margin-top: 4px; }
-#autopic_settings_container .ap-manual-role-settings { margin-top: 12px; }
-#autopic_settings_container .ap-manual-role-settings > summary { display: list-item; cursor: pointer; }
-@keyframes fadeInGen { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
-@media screen and (max-width: 500px) {
-    #autopic_settings_container .flex-container.flexnowrap { flex-wrap: wrap !important; gap: 8px !important; }
-    #autopic_settings_container .gen-custom-input { width: 100%; } /* !important 제거하여 수동 리사이징 우선권 부여 */
-}
-/* NAI Rescale 슬라이더 비활성 상태 */
-#nai_cfg_rescale:disabled {
-    opacity: 0.35;
-    cursor: not-allowed;
-}
-
-.ap-manual-gen-btn {
-    color: var(--ap-accent, #4a90e2); /* AutoPic의 포인트 컬러 사용 */
-    cursor: pointer;
-    opacity: 0.8;
-    transition: opacity 0.2s;
-}
-
-.ap-manual-gen-btn:hover {
-    opacity: 1;
-    transform: scale(1.1);
-}
-
-#autopic_settings_container code {
-    background: var(--ap-bg-item) !important;
-    color: var(--ap-text) !important;
-    border: 1px solid var(--ap-border);
-    padding: 1px 5px;
-    border-radius: 3px;
-}
-</style>

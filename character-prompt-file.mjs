@@ -14,6 +14,8 @@ function normalizeEntry(entry, index) {
     if (entry.enabled != null && typeof entry.enabled !== 'boolean') throw invalid();
     result.enabled = entry.enabled !== false;
 
+    if (typeof entry.folder === 'string' && entry.folder.trim()) result.folder = entry.folder.trim().slice(0, 40);
+
     if (entry.center != null) {
         if (typeof entry.center !== 'object' || Array.isArray(entry.center)) throw invalid();
         result.center = {};

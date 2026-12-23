@@ -1,9 +1,8 @@
 import { createAutopicId } from './id.mjs';
 import { parseAutopic, assertNoAutopicTags } from './structured-prompt.mjs';
 import { planMetadataImport, applyMetadataImport, RESOLUTION_PRESETS, resolutionPreset } from './nai-metadata-import.mjs';
-import { bindStylePresets } from './nai-presets.mjs';
-const MAX_IMAGE_BYTES = 40 * 1024 * 1024;
-let renderStylePresets = () => {};
+import { referenceSupport, activeReferences, buildReferences, renderReferences } from './references.mjs';
+export const MAX_IMAGE_BYTES = 40 * 1024 * 1024;
 let activeProfile;
 let dropBinding;
 const promptDrafts = new Map();
@@ -14,8 +13,25 @@ function draftFor(model) {
 }
 function promptState(model, field) {
     const dirty = Object.hasOwn(draftFor(model), field);
-    $(`#nai-params-card [data-save-prompt="${field}"]`).prop('disabled', !dirty);
-    $(`#nai-params-card [data-prompt-status="${field}"]`).text(dirty ? '저장하지 않은 변경' : '저장된 내용');
+    $(`#autopic_settings_container [data-save-prompt="${field}"]`).prop('disabled', !dirty);
+    $(`#autopic_settings_container [data-prompt-status="${field}"]`).text(dirty ? '아직 적용하지 않았습니다. ‘적용’을 눌러야 그림에 쓰입니다.' : '').toggleClass('is-dirty', dirty);
+}
+/** 입력했지만 아직 적용하지 않은 프롬프트. 그림체 저장·되돌리기가 함께 다룬다. */
+export function createPromptDrafts(getNai) {
+    return {
+        has: model => Object.keys(draftFor(model)).length > 0,
+        copy: model => ({ ...draftFor(model) }),
+        restore: (model, drafts) => { promptDrafts.set(model, { ...drafts }); },
+        commit(model) {
+            const nai = getNai();
+            nai.directSettings = { ...nai.directSettings, [model]: { ...nai.directSettings?.[model], ...draftFor(model) } };
+            promptDrafts.set(model, {});
+        },
+    };
+}
+export function currentDirectSettings(getNai) {
+    const nai = getNai();
+    return activeProfile?.id === nai.generationMode ? directSettings(nai, activeProfile.profile) : null;
 }
 const importedLists = new WeakMap();
 
@@ -72,45 +88,43 @@ async function inspectMetadataFile(file, getNai) {
         if (plan.settings.steps !== undefined) entries.push(`${plan.settings.steps} Steps`);
         if (plan.settings.scale !== undefined) entries.push(`Guidance ${plan.settings.scale}`);
         if (plan.shared.seed !== undefined) entries.push(`Seed ${plan.shared.seed}`);
+        if (plan.prompts.prefix !== undefined) entries.push(`품질 태그 ${{ standard: 'Standard', light: 'Light', none: '없음' }[plan.prompts.quality]}`);
         if (plan.characters.length) entries.push(`캐릭터 ${plan.characters.length}`);
         entries.forEach(text => summary.append($('<span>').text(text)));
         $('#nai_metadata_prompt').text([plan.prompts.prefix || '', plan.prompts.negative_prompt ? `UC: ${plan.prompts.negative_prompt}` : '', ...plan.characters.map((c, i) => `Character ${i + 1}: ${c.prompt}\nUC: ${c.uc}`)].filter(Boolean).join('\n\n'));
         const notices = $('#nai_metadata_warnings').empty();
         plan.warnings.forEach(text => notices.append($('<li>').text(text)));
         $('#nai_import_generation').prop('checked', true);
-        $('#nai_import_seed').prop('disabled', plan.shared.seed === undefined).prop('checked', plan.shared.seed !== undefined);
-        $('#nai_import_prompts').prop('checked', false).prop('disabled', plan.prompts.prefix === undefined);
-        $('#nai_import_uc').prop('checked', false).prop('disabled', plan.prompts.negative_prompt === undefined);
+        $('#nai_import_seed').prop('checked', false).prop('disabled', plan.shared.seed === undefined);
+        $('#nai_import_prompts').prop('checked', plan.prompts.prefix !== undefined).prop('disabled', plan.prompts.prefix === undefined);
+        $('#nai_import_uc').prop('checked', plan.prompts.negative_prompt !== undefined).prop('disabled', plan.prompts.negative_prompt === undefined);
         $('#nai_import_characters').prop('checked', false).prop('disabled', plan.characters.length === 0);
         $('#nai_metadata_preview').prop('hidden', false);
-        importStatus('설정을 찾았습니다. 가져올 항목을 선택해 적용하세요.');
+        importStatus('설정을 찾았습니다. 가져올 항목을 고르세요.');
     } catch (error) { if (job === importJob) importStatus(error.message, true); }
     finally {
         if (job === importJob) { $('#nai_metadata_dropzone').attr('aria-busy', 'false'); $('#nai_metadata_pick').prop('disabled', false); }
     }
 }
 
-function syncResolution() {
-    const width = $('#nai-params-card [data-direct="width"]').val(), height = $('#nai-params-card [data-direct="height"]').val();
-    const preset = resolutionPreset(width, height);
-    $('#nai-params-card [data-resolution]').each(function () { $(this).attr('aria-pressed', String(this.dataset.resolution === preset)); });
-    $('#nai_resolution_label').text(`${width || '—'} × ${height || '—'}${preset === 'custom' ? ' · 사용자 지정' : ''}`);
+// Medium은 따로 만들어진 모델이라 아래 값이 고정된다. 사용자의 High 설정은 지우지 않고 잠가 둔다.
+function syncEffort(nai, profile, settings) {
+    const hasReference = activeReferences(nai, referenceSupport(profile)).length > 0;
+    const medium = !!profile.effort && settings.effort === 'medium', locked = medium && !hasReference;
+    $('#nai_effort').prop('hidden', !profile.effort);
+    $('#nai_effort [data-effort]').each(function () { $(this).attr('aria-pressed', String(this.dataset.effort === (medium ? 'medium' : 'high'))); });
+    $('#nai_effort_help').text(!medium ? 'Steps, Sampler, 제외할 태그를 모두 쓸 수 있습니다.'
+        : hasReference ? '참조 이미지를 쓰는 동안은 High로 그립니다. 참조를 끄면 다시 Medium으로 그립니다.'
+            : '14 Steps와 Euler Ancestral로 고정되고, 제외할 태그와 Guidance Rescale은 쓰지 않습니다. High에서 쓰던 값은 그대로 남아 있습니다.');
+    $('#autopic_settings_container').find('[data-direct=steps], [data-direct=sampler], [data-direct=ucPreset], [data-direct=negative_prompt], #nai_cfg_rescale').prop('disabled', locked);
+    $('#autopic_settings_container [data-medium-note]').prop('hidden', !locked);
 }
-let referenceSource;
-let referenceCanvas;
-async function prepareReference(source, letterbox) {
-    if (referenceSource !== source) {
-        referenceSource = source;
-        referenceCanvas = Promise.resolve().then(() => letterbox(`data:image/png;base64,${source}`));
-    }
-    try {
-        const image = await referenceCanvas;
-        if (!image) throw new Error('Reference 이미지 변환에 실패했습니다.');
-        return image;
-    } catch (error) {
-        if (referenceSource === source) { referenceSource = undefined; referenceCanvas = undefined; }
-        throw error;
-    }
+
+function syncResolution() {
+    const width = $('#autopic_settings_container [data-direct="width"]').val(), height = $('#autopic_settings_container [data-direct="height"]').val();
+    const preset = resolutionPreset(width, height);
+    $('#autopic_settings_container [data-resolution]').each(function () { $(this).attr('aria-pressed', String(this.dataset.resolution === preset)); });
+    $('#nai_resolution_label').text(`${width || '—'} × ${height || '—'}${preset === 'custom' ? ' · 사용자 지정' : ''}`);
 }
 export async function getDirectModels() {
     if (!modelRequest) {
@@ -128,19 +142,18 @@ export function isDirect(nai) { return !!nai.generationMode && nai.generationMod
 export function directSettings(nai, profile) {
     nai.directSettings ??= {};
     nai.directSettings[nai.generationMode] ??= {};
-    return { ...profile.defaults, prefix: '', negative_prompt: '', dataset: 'anime', transparent: false, variety: false, normalizeVibes: true, useImportedCharacters: false, ...nai.directSettings[nai.generationMode] };
+    return { ...profile.defaults, prefix: '', negative_prompt: '', dataset: 'anime', transparent: false, variety: false, normalizeVibes: true, useImportedCharacters: false, effort: 'high', ...nai.directSettings[nai.generationMode] };
 }
 
-export function bindDirectSettings(getNai, save, refresh) {
+export function bindDirectSettings(getNai, save, refresh, onDraft = () => {}) {
     closeImport();
-    renderStylePresets = bindStylePresets(getNai, () => activeProfile?.id === getNai().generationMode ? directSettings(getNai(), activeProfile.profile) : null, save, refresh);
     const setSize = (width, height) => {
         const nai = getNai();
         nai.directSettings ??= {};
         const settings = nai.directSettings[nai.generationMode] ??= {};
         if (settings.width === width && settings.height === height) return;
         Object.assign(settings, { width, height });
-        $('#nai-params-card [data-direct=width]').val(width); $('#nai-params-card [data-direct=height]').val(height);
+        $('#autopic_settings_container [data-direct=width]').val(width); $('#autopic_settings_container [data-direct=height]').val(height);
         syncResolution(); save();
     };
     $('#nai_generation_mode').off('.autopicDirect').on('change.autopicDirect', function () {
@@ -149,7 +162,7 @@ export function bindDirectSettings(getNai, save, refresh) {
         save();
         refresh();
     });
-    $('#nai-params-card [data-direct]').off('.autopicDirect').on('change.autopicDirect', function () {
+    $('#autopic_settings_container [data-direct]').off('.autopicDirect').on('change.autopicDirect', function () {
         if (manualPrompts.includes(this.dataset.direct)) return;
         const nai = getNai();
         nai.directSettings ??= {};
@@ -158,28 +171,35 @@ export function bindDirectSettings(getNai, save, refresh) {
         save();
         if (['width', 'height'].includes(this.dataset.direct)) syncResolution();
     });
-    $('#nai-params-card textarea[data-direct]').on('input.autopicDirect', function () {
+    $('#autopic_settings_container textarea[data-direct]').on('input.autopicDirect', function () {
         const field = this.dataset.direct;
         if (!manualPrompts.includes(field)) return;
         const nai = getNai(), drafts = draftFor(nai.generationMode);
         if (this.value === (nai.directSettings?.[nai.generationMode]?.[field] || '')) delete drafts[field];
         else drafts[field] = this.value;
         promptState(nai.generationMode, field);
+        onDraft();
     });
-    $('#nai-params-card [data-save-prompt]').off('.autopicDirect').on('click.autopicDirect', function () {
+    $('#autopic_settings_container [data-save-prompt]').off('.autopicDirect').on('click.autopicDirect', function () {
         const nai = getNai(), field = this.dataset.savePrompt, drafts = draftFor(nai.generationMode);
         if (!Object.hasOwn(drafts, field)) return;
         nai.directSettings ??= {};
         (nai.directSettings[nai.generationMode] ??= {})[field] = drafts[field];
         delete drafts[field]; save(); promptState(nai.generationMode, field);
     });
-    $('#nai-params-card [data-resolution]').off('.autopicDirect').on('click.autopicDirect', function () {
+    $('#autopic_settings_container [data-resolution]').off('.autopicDirect').on('click.autopicDirect', function () {
         const size = RESOLUTION_PRESETS[this.dataset.resolution];
         setSize(size.width, size.height);
         $('#nai_custom_resolution').prop('open', false);
     });
+    $('#nai_effort [data-effort]').off('.autopicDirect').on('click.autopicDirect', function () {
+        const nai = getNai();
+        nai.directSettings ??= {};
+        (nai.directSettings[nai.generationMode] ??= {}).effort = this.dataset.effort;
+        save(); refresh();
+    });
     $('#nai_swap_size').off('.autopicDirect').on('click.autopicDirect', () => {
-        setSize(Number($('#nai-params-card [data-direct=height]').val()), Number($('#nai-params-card [data-direct=width]').val()));
+        setSize(Number($('#autopic_settings_container [data-direct=height]').val()), Number($('#autopic_settings_container [data-direct=width]').val()));
     });
     $('#nai_metadata_pick').off('.autopicDirect').on('click.autopicDirect', () => $('#nai_metadata_file').trigger('click'));
     $('#nai_metadata_file').off('.autopicDirect').on('change.autopicDirect', function () { const file = this.files?.[0]; this.value = ''; void inspectMetadataFile(file, getNai); });
@@ -201,7 +221,7 @@ export function bindDirectSettings(getNai, save, refresh) {
         try {
             const options = Object.fromEntries(['generation', 'seed', 'prompts', 'uc', 'characters'].map(key => [key, $(`#nai_import_${key}`).prop('checked') && !$(`#nai_import_${key}`).prop('disabled')]));
             Object.assign(getNai(), applyMetadataImport(getNai(), pendingImport, { ...options, main: options.prompts, prompts: false }));
-            save(); closeImport(); refresh({ replacePrompts: [options.prompts && 'prefix', options.uc && 'negative_prompt'].filter(Boolean) }); importStatus('선택한 항목만 적용했습니다. 제외한 항목은 현재 설정을 유지합니다.');
+            save(); closeImport(); refresh({ replacePrompts: [options.prompts && 'prefix', options.uc && 'negative_prompt'].filter(Boolean) }); importStatus('켜진 항목을 적용했습니다. 계속 쓰려면 새 그림체로 저장하세요.');
         } catch (error) { importStatus(error.message, true); }
     });
     $('#nai_clear_imported_characters').off('.autopicDirect').on('click.autopicDirect', () => {
@@ -210,25 +230,33 @@ export function bindDirectSettings(getNai, save, refresh) {
     });
 }
 
+/** 꺼진 기능의 하위 설정을 흐리게 하고 키보드로도 들어가지 않게 한다. */
+export function setSectionEnabled(selector, enabled) {
+    $(selector).toggleClass('is-disabled', !enabled).prop('inert', !enabled);
+}
+
 let refreshId = 0;
-export async function refreshDirectSettings(getNai, options = {}) {
+export async function refreshDirectSettings(getNai, save, options = {}) {
     const id = ++refreshId;
     const nai = getNai();
     for (const field of options.replacePrompts || []) delete draftFor(nai.generationMode)[field];
     const direct = isDirect(nai);
     syncCharacterPositionVisibility(nai);
     $('#nai_generation_mode').val(nai.generationMode || 'legacy');
-    $('#nai_direct_options, .ap-direct-only').prop('hidden', !direct);
-    $('.ap-legacy-options').prop('hidden', direct);
-    $('#nai_model_badge').text(direct ? nai.generationMode === 'nai-diffusion-5-full' ? 'V5 FULL' : 'V4.5 FULL' : 'ST');
+    $('#autopic_settings_container .ap-direct-only').prop('hidden', !direct);
+    $('#autopic_settings_container .ap-legacy-options').prop('hidden', direct);
     $('#nai_use_server_plugin').prop('disabled', direct);
     $('#nai_vibe_enabled, #nai_ref_enabled').prop('disabled', false);
     $('#nai_reference_controls').prop('hidden', false);
     $('#nai_reference_unavailable').prop('hidden', true);
-    if (!direct) { $('#nai-params-card').css('opacity', '1'); return; }
-    $('#nai-params-card').css('opacity', '1');
-    $('#nai_plugin_options').css({ opacity: '1', 'pointer-events': 'auto' });
-    $('#nai_direct_status').text('모델 설정 확인 중…');
+    if (!direct) {
+        $('#nai_effort').prop('hidden', true);
+        $('#nai_vibe_block, #nai_ref_block').prop('hidden', false);
+        $('#nai_cfg_rescale').prop('disabled', false);
+        return;
+    }
+    setSectionEnabled('#nai_plugin_options', true);
+    $('#nai_direct_status').text('모델 설정 확인 중…').removeClass('is-error');
     try {
         const models = await getDirectModels();
         if (id !== refreshId) return;
@@ -236,15 +264,14 @@ export async function refreshDirectSettings(getNai, options = {}) {
         if (!profile) throw new Error('지원하지 않는 직접 생성 모델입니다.');
         activeProfile = { id: nai.generationMode, profile };
         const settings = directSettings(nai, profile);
-        renderStylePresets();
         for (const [field, values] of Object.entries({ sampler: profile.samplers, scheduler: profile.schedulers, quality: profile.qualityPresets })) {
-            const select = $(`#nai_direct_options [data-direct="${field}"]`);
+            const select = $(`#autopic_settings_container [data-direct="${field}"]`);
             if (select.attr('data-options-model') === nai.generationMode) continue;
             select.empty().attr('data-options-model', nai.generationMode);
             const names = { k_euler_ancestral: 'Euler Ancestral', k_euler: 'Euler', k_dpmpp_2s_ancestral: 'DPM++ 2S Ancestral', k_dpmpp_2m: 'DPM++ 2M', k_dpmpp_sde: 'DPM++ SDE', k_dpmpp_2m_sde: 'DPM++ 2M SDE', karras: 'Karras', exponential: 'Exponential', polyexponential: 'Polyexponential', standard: 'Standard', light: 'Light', none: '없음' };
             values.forEach(value => select.append(new Option(names[value] || value, value)));
         }
-        $('#nai-params-card [data-direct]').each(function () {
+        $('#autopic_settings_container [data-direct]').each(function () {
             if (this.type === 'checkbox') this.checked = !!settings[this.dataset.direct];
             else {
                 const field = this.dataset.direct;
@@ -265,32 +292,43 @@ export async function refreshDirectSettings(getNai, options = {}) {
             imported.forEach((character, index) => {
                 const row = $('<div class="ap-field">').append($('<span>').text(`캐릭터 ${index + 1}`));
                 for (const [key, label] of [['prompt', '프롬프트'], ['uc', 'UC']]) {
-                    row.append($('<textarea class="gen-custom-input" rows="2">').attr('aria-label', `가져온 캐릭터 ${index + 1} ${label}`).val(character[key] || '').on('change', function () {
+                    row.append($('<textarea class="ap-input" rows="2">').attr('aria-label', `가져온 캐릭터 ${index + 1} ${label}`).val(character[key] || '').on('change', function () {
                         getNai().directSettings[nai.generationMode].importedCharacters[index][key] = this.value;
                         // Use ST's existing setting persistence callback (no extra server request).
-                        $('#nai-params-card [data-direct="useImportedCharacters"]').trigger('change');
+                        $('#autopic_settings_container [data-direct="useImportedCharacters"]').trigger('change');
                     }));
                 }
                 list.append(row);
             });
         }
-        $('#nai-params-card [data-feature="transparency"]').prop('hidden', !profile.transparency);
-        $('#nai-params-card [data-feature="variety"]').prop('hidden', !profile.variety);
-        $('#nai-params-card [data-direct="transparent"]').prop('disabled', !profile.transparency);
-        $('#nai-params-card [data-direct="variety"]').prop('disabled', !profile.variety);
-        $('#nai-params-card [data-direct="scheduler"]').prop('disabled', profile.schedulers.length === 1);
-        $('#nai-params-card [data-direct="normalizeVibes"]').prop('disabled', !profile.vibe);
+        $('#autopic_settings_container [data-feature="transparency"]').prop('hidden', !profile.transparency);
+        $('#autopic_settings_container [data-feature="variety"]').prop('hidden', !profile.variety);
+        $('#autopic_settings_container [data-direct="transparent"]').prop('disabled', !profile.transparency);
+        $('#autopic_settings_container [data-direct="variety"]').prop('disabled', !profile.variety);
+        $('#autopic_settings_container [data-direct="scheduler"]').prop('disabled', profile.schedulers.length === 1);
+        $('#autopic_settings_container [data-direct="normalizeVibes"]').prop('disabled', !profile.vibe);
         $('#nai_vibe_enabled').prop('disabled', !profile.vibe);
-        $('#nai_ref_enabled').prop('disabled', !profile.reference);
-        $('#nai_reference_controls').prop('hidden', !profile.vibe && !profile.reference);
-        $('#nai_reference_unavailable').prop('hidden', profile.vibe || profile.reference);
-        if (!profile.vibe) $('#nai_vibe_options').css({ opacity: '0.4', 'pointer-events': 'none' });
-        if (!profile.reference) $('#nai_ref_options').css({ opacity: '0.4', 'pointer-events': 'none' });
+        const support = referenceSupport(profile);
+        $('#nai_ref_enabled').prop('disabled', !support);
+        $('#nai_vibe_block').prop('hidden', !profile.vibe);
+        $('#nai_ref_block').prop('hidden', !support);
+        $('#nai_reference_controls').prop('hidden', !profile.vibe && !support);
+        $('#nai_reference_unavailable').prop('hidden', profile.vibe && !!support)
+            .text(support ? 'V5는 Vibe Transfer를 지원하지 않습니다. V4.5에서 쓰던 Vibe 설정은 그대로 보관됩니다.'
+                : 'V5에서 Precise Reference와 Effort를 쓰려면 AutoPic 서버 플러그인을 새 버전으로 바꾸고 ST를 다시 시작해 주세요.');
+        if (!profile.vibe) setSectionEnabled('#nai_vibe_options', false);
+        if (!support) setSectionEnabled('#nai_ref_options', false);
+        else {
+            $('#nai_ref_help').text(`참조할 그림의 캐릭터나 그림체${support.outfit ? ', 의상' : ''}를 따라 그립니다. 참조 1장마다 그림당 5 Anlas가 더 듭니다.${profile.vibe ? ' Vibe와 함께 쓸 수 없습니다.' : ''}`);
+            const saveReferences = () => { save(); syncEffort(getNai(), profile, directSettings(getNai(), profile)); };
+            renderReferences(document.getElementById('nai_ref_list'), nai, support, saveReferences);
+        }
+        syncEffort(nai, profile, settings);
         $('#nai_direct_status').text(profile.transparency
-            ? '최대 22캐릭터 · 자유 좌표 · 투명 PNG · Karras 고정'
-            : '최대 6캐릭터 · 격자 좌표 · Vibe & Precise Reference');
+            ? `캐릭터 최대 ${profile.maxCharacters}명, 자유 좌표, 투명 배경${referenceSupport(profile) ? ', Precise Reference를' : '을'} 쓸 수 있습니다.`
+            : '캐릭터 최대 6명, Vibe와 Precise Reference를 쓸 수 있습니다.');
     } catch (error) {
-        if (id === refreshId) $('#nai_direct_status').text(error.message);
+        if (id === refreshId) $('#nai_direct_status').text(error.message).addClass('is-error');
     }
 }
 
@@ -306,9 +344,9 @@ export function joinDirectSections(prefix, scene) {
 }
 
 /** Generates and saves a PNG using ST's image storage, without invoking /sd. */
-export async function generateDirect({ nai, prompt, payload, library = [], context, getHeaders, saveImage, letterbox }) {
+export async function generateDirect({ nai, prompt, payload, library = [], context, getHeaders, saveImage }) {
     // Snapshot before awaiting: changing settings mid-request must not change its model/seed.
-    nai = { ...nai, vibeImages: nai.vibeImages?.map(v => ({ ...v })),
+    nai = { ...nai, vibeImages: nai.vibeImages?.map(v => ({ ...v })), refImages: nai.refImages?.map(ref => ({ ...ref })),
         directSettings: { [nai.generationMode]: structuredClone(nai.directSettings?.[nai.generationMode] || {}) } };
     delete nai.stylePresets;
     const models = await getDirectModels();
@@ -339,14 +377,16 @@ export async function generateDirect({ nai, prompt, payload, library = [], conte
     for (const character of body.characterPrompts) { assertNoAutopicTags(character.prompt); assertNoAutopicTags(character.uc); }
     delete body.importedCharacters; delete body.useImportedCharacters; delete body.prefix;
     if (profile.vibe && nai.vibeEnabled) body.vibes = (nai.vibeImages ?? []).filter(v => v.base64).map(v => ({ image: v.base64, information: v.infoExtracted ?? 0.7, strength: v.strength ?? 0.6 }));
-    if (profile.reference && nai.refEnabled && nai.refImage) {
-        const image = await prepareReference(nai.refImage, letterbox);
-        if (!image) throw new Error('Reference 이미지 변환에 실패했습니다.');
-        body.reference = { image, mode: nai.refMode, strength: nai.refStrength, fidelity: nai.refFidelity };
+    const references = await buildReferences(nai, referenceSupport(profile));
+    if (references.length) {
+        if (profile.references) body.references = references;
+        else body.reference = references[0]; // 예전 서버 플러그인 형식
     }
     const response = await fetch('/api/plugins/autopic/generate-direct', { method: 'POST', headers: getHeaders(), body: JSON.stringify(body) });
     if (!response.ok) {
-        let message = `AutoPic 직접 생성 실패 (HTTP ${response.status})`;
+        let message = response.status === 404
+            ? 'AutoPic 서버 플러그인이 없습니다. 플러그인을 설치하고 ST를 다시 시작하거나, 그림체 탭에서 ST 이미지 생성 확장을 고르세요.'
+            : `AutoPic 직접 생성 실패 (HTTP ${response.status})`;
         try { message = (await response.json()).message || message; } catch { /* preserve HTTP error */ }
         throw new Error(message);
     }

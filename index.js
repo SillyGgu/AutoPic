@@ -8,11 +8,11 @@ import {
 import { composeManualPrompt, requestManualPrompt } from './manual-prompt.mjs';
 import { bindManualPresetSelection, showManualGenerationOptions } from './manual-ui.mjs';
 import { removeManualArtifacts, hasManualArtifacts, manualParagraphs, manualContext, parseManualPlan, insertManualIllustrations } from './manual-generation.mjs';
-import { slotMarkup, slotIds, slotRecord, reserveSlot, writeSlot, renderSlots, clearSlotPrompts, pruneSlots, configureSlotProtection, slotSubscription } from './image-slots.mjs';
+import { slotMarkup, slotIds, slotRecord, reserveSlot, writeSlot, addSlotPage, renderSlots, clearSlotPrompts, pruneSlots, configureSlotProtection, slotSubscription, restoreSlotMarkup, stripSlotLeftovers } from './image-slots.mjs';
 import * as ST_MEDIA from '../../../constants.js';
 import { gallerySources, selectedGallerySource, recoverGalleryRecords, syncGalleryMedia } from './gallery.mjs';
 import { parseAutopic } from './structured-prompt.mjs';
-import { imageKey, rememberImage, imageRecord, resolveRecord, migrateImageRecords, pruneImageRecords, clearImageRecords } from './image-records.mjs';
+import { imageKey, rememberImage, imageRecord, imageStyle, imageHistory, addImageHistory, resolveRecord, migrateImageRecords, pruneImageRecords, clearImageRecords } from './image-records.mjs';
 import { extension_settings, getContext } from '../../../extensions.js';
 import {
     generateRaw,
@@ -22,12 +22,25 @@ import {
     updateMessageBlock,
     characters,
     getRequestHeaders,
+    getThumbnailUrl,
 } from '../../../../script.js';
 import { appendMediaToMessage } from '../../../../script.js';
 import { download, regexFromString, saveBase64AsFile } from '../../../utils.js';
-import { isDirect, syncCharacterPositionVisibility, bindDirectSettings, refreshDirectSettings, generateDirect, readMetadataBuffer } from './nai-direct.mjs';
+import { isDirect, syncCharacterPositionVisibility, bindDirectSettings, refreshDirectSettings, generateDirect, readMetadataBuffer, MAX_IMAGE_BYTES, getDirectModels, createPromptDrafts, currentDirectSettings, setSectionEnabled } from './nai-direct.mjs';
+import { RESOLUTION_PRESETS, resolutionPreset, metadataCharacters } from './nai-metadata-import.mjs';
+import { createAppearanceImportDialog } from './appearance-image-import.mjs';
+import { createStyleController, withStyle, rememberStyleImage, stylesFor } from './style-library.mjs';
+import { el, renderStylePicker, createStyleGallery, dialogTitle, styleStateText } from './style-ui.mjs';
+import { createFolders, createFolderPicker, emptyFolder, folderBox, forgetPictures, groupByFolder, moveToFolder } from './folders.mjs';
+import { createQuickPanel } from './quick-panel.mjs';
+import { watchSelects } from './select-fit.mjs';
+import { activeReferences, addReferenceFile, letterboxReference, migrateReferences, referenceUrl, renderReferences } from './references.mjs';
+import { CHARACTER_TAG_PROMPT, isPreviousTagPrompt, CHARACTER_TASK_TAG, createTaggerDialog, profileText } from './character-tagger.mjs';
+import { user_avatar } from '../../../personas.js';
+import { power_user } from '../../../power-user.js';
+import { loadWorldInfo, world_info, world_names, METADATA_KEY } from '../../../world-info.js';
 import { SlashCommandParser } from '../../../slash-commands/SlashCommandParser.js';
-import { callGenericPopup, POPUP_RESULT, POPUP_TYPE } from '../../../popup.js';
+import { Popup, POPUP_RESULT, POPUP_TYPE } from '../../../popup.js';
 import { ConnectionManagerRequestService } from '../../shared.js';
 
 
@@ -35,23 +48,23 @@ const extensionName = 'AutoPic';
 // 하드코딩 금지 — 실제 설치된 폴더 경로를 자동 계산 (폴더명이 무엇이든 자기 폴더의 html을 읽음)
 const extensionFolderPath = new URL('.', import.meta.url).pathname.replace(/\/$/, '');
 
+const PERSONA_KEY = 'persona:';
+
+/** 지금 대화 중인 봇에 저장한 외형. 켜져 있고 태그가 있는 것만 돌려준다. */
 function getCurrentAutopicCharacterPromptsForNai() {
+    return readAppearances(currentCharacter()?.avatar);
+}
+
+function currentCharacter() {
+    const context = getContext();
+    return characters[context.characterId ?? characters.findIndex(c => c.avatar === context.character?.avatar)];
+}
+
+function readAppearances(key) {
     try {
-        const context = getContext();
-        const charId = context.characterId ?? characters.findIndex(c => c.avatar === context.character?.avatar);
-
-        if (charId === undefined || charId === -1 || !characters[charId]) {
-            return [];
-        }
-
-        const avatarFile = characters[charId].avatar;
-        const charData = extension_settings[extensionName]?.characterPrompts?.[avatarFile];
-
-        if (!Array.isArray(charData)) {
-            return [];
-        }
-
-        return charData
+        const entries = key && extension_settings[extensionName]?.characterPrompts?.[key];
+        if (!Array.isArray(entries)) return [];
+        return entries
             .map((item, index) => ({
                 name: String(item?.name ?? '').trim(),
                 prompt: String(item?.prompt ?? '').trim(),
@@ -80,7 +93,7 @@ function shouldUseAutopicNaiProxy() {
         && Array.isArray(nai?.vibeImages)
         && nai.vibeImages.some(v => v?.base64);
     // ★ 레퍼런스가 켜져 있고 이미지가 있으면 무조건 프록시 경유
-    const refActive = !!nai?.refEnabled && !!nai?.refImage;
+    const refActive = activeReferences(nai, LEGACY_REFERENCES).length > 0;
 	return !!pendingNaiPayload
 		|| Number(nai?.cfg_rescale ?? 0) > 0
 		|| seedActive
@@ -158,14 +171,14 @@ function shouldUseAutopicNaiProxy() {
                 }
 
                 // 레퍼런스 이미지 (Director Reference) 주입
-                if (naiParams?.refEnabled && naiParams?.refImage) {
-                    // ★ 매 생성마다 허용 캔버스 크기로 레터박스 (예전에 저장한 이미지도 안전하게 보정)
-                    const lettered = await letterboxToReferenceCanvas('data:image/png;base64,' + naiParams.refImage);
-                    body.reference_image    = lettered || naiParams.refImage;
-                    body.reference_strength = typeof naiParams.refStrength === 'number' ? naiParams.refStrength : 1.0;
-                    body.reference_fidelity = typeof naiParams.refFidelity === 'number' ? naiParams.refFidelity : 1.0;
-                    body.reference_mode     = naiParams.refMode || 'character&style';
-                    console.log('[AutoPic Interceptor] 레퍼런스 주입 (mode:', body.reference_mode, ', strength:', body.reference_strength, ', fidelity:', body.reference_fidelity, ')');
+                const [ref] = activeReferences(naiParams, LEGACY_REFERENCES);
+                if (ref) {
+                    try {
+                        body.reference_image = await letterboxReference(referenceUrl(naiParams, ref));
+                        body.reference_strength = Math.min(1, ref.strength ?? 1);
+                        body.reference_fidelity = ref.fidelity ?? 1;
+                        body.reference_mode = ref.mode;
+                    } catch (error) { toastr.warning(`${error.message} 참조 없이 그립니다.`, '오토픽'); }
                 }
                 if (pendingNaiPayload?.negative_prompt) {
                     body.negative_prompt = [body.negative_prompt, pendingNaiPayload.negative_prompt]
@@ -186,7 +199,7 @@ function shouldUseAutopicNaiProxy() {
 
                 const vibeWarning = proxyResponse.headers?.get?.('X-AutoPic-Vibe-Warning');
                 if (vibeWarning) {
-                    toastr.warning(vibeWarning, 'AutoPic Vibe Transfer');
+                    toastr.warning(decodeURIComponent(vibeWarning), 'AutoPic Vibe Transfer');
                 }
 
                 // 프록시 응답을 클론해서 PROHIBITED_CONTENT 여부 확인
@@ -240,6 +253,9 @@ const NAI_DEFAULTS = {
     refFidelity: 1.0,
     refMode: 'character&style',   // 'character&style' | 'character' | 'style'
 };
+// ST 이미지 생성 확장을 거칠 때는 서버 플러그인이 참조 한 장만 받는다.
+const LEGACY_REFERENCES = { max: 1, strengthMax: 1, fidelity: true, outfit: false, bucket: false };
+const TAGGING_DEFAULTS = { template: CHARACTER_TAG_PROMPT, profileId: '', maxTokens: 4000 };
 const MANUAL_DEFAULTS = {
     enabled: true,
     profileId: '',
@@ -254,6 +270,7 @@ function getNaiParams() {
     for (const [k, v] of Object.entries(NAI_DEFAULTS)) {
         if (s.naiParams[k] === undefined) s.naiParams[k] = v;
     }
+    migrateReferences(s.naiParams);
     return s.naiParams;
 }
 
@@ -272,6 +289,12 @@ function getManualParams() {
     return s.manualGeneration;
 }
 
+function getTaggingParams() {
+    const s = extension_settings[extensionName], saved = s.characterTagging;
+    if (saved?.template && isPreviousTagPrompt(saved.template)) delete saved.template;
+    return s.characterTagging = { ...TAGGING_DEFAULTS, ...saved };
+}
+
 function getOutfitPrompt() {
     return buildOutfitPrompt(extension_settings[extensionName].outfitPromptTemplate ?? OUTFIT_PROMPT);
 }
@@ -283,6 +306,15 @@ const INSERT_TYPE = {
     NEW_MESSAGE: 'new',
     REPLACE: 'replace',
 };
+
+const INSERT_LABELS = {
+    [INSERT_TYPE.INLINE]: '메시지 아래에 넣기',
+    [INSERT_TYPE.REPLACE]: '글 사이에 넣기',
+    [INSERT_TYPE.NEW_MESSAGE]: '새 메시지로 올리기',
+};
+const THEMES = ['auto', 'dark', 'light', 'pink'];
+const MAX_RECENT_IMAGES = 24;
+const MAX_COVER_CHOICES = 12;
 
 let pendingNaiPayload = null;
 const autopicMessageObservers = new Map();
@@ -364,10 +396,9 @@ function getAttrValue(attrs, name) {
     return match ? decodeHtmlAttribute(match[1]).trim() : '';
 }
 
-function createAutopicImageTag(src, title, idPrefix = 'tag', message) {
-    const tagId = `${idPrefix}-${createAutopicId()}`;
+function createAutopicImageTag(src, title, idPrefix = 'tag', message, tagId = `${idPrefix}-${createAutopicId()}`) {
     if (message) {
-        rememberImage(message, src, title);
+        rememberImage(message, src, title, recentImageStyle(src));
     }
     return `<img src="${escapeHtmlAttribute(src)}" data-autopic-id="${tagId}" title="AutoPic">`;
 }
@@ -422,7 +453,7 @@ async function manageImageRecords(mesId, remove) {
     const context = getContext(), message = context.chat?.[mesId];
     if (!message) return;
     const originalText = message.mes;
-    if (remove && !await callGenericPopup('이 메시지의 AutoPic 생성 정보를 삭제할까요? 이미지는 유지되지만 기존 프롬프트로 리롤할 수 없게 됩니다.', POPUP_TYPE.CONFIRM)) return;
+    if (remove && !await showPopup('이 메시지의 AutoPic 생성 정보를 삭제할까요? 이미지는 유지되지만 기존 프롬프트로 리롤할 수 없게 됩니다.', POPUP_TYPE.CONFIRM)) return;
     pruneSlots(message);
     recoverGalleryRecords(message);
     migrateImageRecords(message);
@@ -610,6 +641,20 @@ function getAutopicImageRangeById(messageText, autopicId) {
     return null;
 }
 
+/** 태그는 &quot; 같은 기호를 풀어서 찾으므로, 풀기 전 글에서 같은 자리의 글자를 돌려준다. */
+function sourceTag(text, tag) {
+    if (!tag || text.includes(tag)) return tag;
+    const places = [];
+    let plain = '';
+    for (const { 0: raw, index } of text.matchAll(/&(?:#x?[\da-f]+|[a-z][\da-z]*);?|\r\n?|[\s\S]/gi)) {
+        const piece = raw[0] === '\r' ? '\n' : raw.length > 1 ? decodeHtmlAttribute(raw) : raw;
+        for (let i = 0; i < piece.length; i++) places.push([index, index + raw.length]);
+        plain += piece;
+    }
+    const at = plain.indexOf(tag);
+    return at < 0 ? tag : text.slice(places[at][0], places[at + tag.length - 1][1]);
+}
+
 function replaceOrAppendAutopicTag(messageText, fullTag, replacement) {
     const text = String(messageText ?? '');
     const value = String(replacement ?? '');
@@ -626,36 +671,41 @@ function replaceOrAppendAutopicTag(messageText, fullTag, replacement) {
         const id = idMatch[1].replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         const imageByIdRegex = new RegExp(`<img\\b(?=[\\s\\S]*?data-autopic-id=["']${id}["'])[\\s\\S]*?(?:"?>|&quot;&gt;)`, 'i');
         if (imageByIdRegex.test(text)) {
-            return text.replace(imageByIdRegex, value);
+            return text.replace(imageByIdRegex, () => value);
         }
     }
 
     if (rawTag && text.includes(rawTag)) {
-        return text.replace(rawTag, value);
+        return text.replace(rawTag, () => value);
     }
 
     if (escapedTag && text.includes(escapedTag)) {
-        return text.replace(escapedTag, value);
+        return text.replace(escapedTag, () => value);
+    }
+
+    const source = sourceTag(text, rawTag);
+    if (source && text.includes(source)) {
+        return text.replace(source, () => value);
     }
 
     const rawAutopicRegex = /<autopic\b[^>]*>[\s\S]*?<\/autopic>/i;
     if (rawAutopicRegex.test(text)) {
-        return text.replace(rawAutopicRegex, value);
+        return text.replace(rawAutopicRegex, () => value);
     }
 
     const escapedAutopicRegex = /&lt;autopic\b[\s\S]*?&lt;\/autopic&gt;/i;
     if (escapedAutopicRegex.test(text)) {
-        return text.replace(escapedAutopicRegex, value);
+        return text.replace(escapedAutopicRegex, () => value);
     }
 
     const rawPicRegex = /<pic[^>]*\sprompt="[^"]*"[^>]*>/i;
     if (rawPicRegex.test(text)) {
-        return text.replace(rawPicRegex, value);
+        return text.replace(rawPicRegex, () => value);
     }
 
     const escapedPicRegex = /&lt;pic[\s\S]*?&gt;/i;
     if (escapedPicRegex.test(text)) {
-        return text.replace(escapedPicRegex, value);
+        return text.replace(escapedPicRegex, () => value);
     }
 
     return value ? `${text}${text ? '<br>' : ''}${value}` : text;
@@ -697,7 +747,7 @@ function replaceExactAutopicTargetOrAppend(messageText, fullTag, replacement) {
     }
 
     if (escapedTag && text.includes(escapedTag)) {
-        return text.replace(escapedTag, value);
+        return text.replace(escapedTag, () => value);
     }
 
     return value ? `${text}${text ? '<br>' : ''}${value}` : text;
@@ -708,7 +758,7 @@ function getCurrentAutopicCharacterLibraryForNai() {
     const byName = new Map();
 
     for (const item of items) {
-        if (item.name) {
+        if (item.name && !byName.has(normalizeRefName(item.name))) {
             byName.set(normalizeRefName(item.name), item);
         }
     }
@@ -791,7 +841,9 @@ function extractPicRequests(messageText, fallbackRegex) {
         return requests;
     }
 
-    return [...text.matchAll(fallbackRegex)].map(match => ({
+    // 기호를 먼저 풀면 태그 안의 &quot;에서 내용이 끊기므로, 원래 글에서 찾은 것을 우선한다.
+    const original = [...String(messageText ?? '').matchAll(fallbackRegex)], decoded = [...text.matchAll(fallbackRegex)];
+    return (decoded.length > original.length ? decoded : original).map(match => ({
         fullTag: match[0],
         prompt: decodeHtmlAttribute(match[1] || '').trim(),
         editText: decodeHtmlAttribute(match[1] || '').trim(),
@@ -804,7 +856,12 @@ const defaultAutoPicSettings = {
     translationCompatibility: 'off',
     insertType: INSERT_TYPE.DISABLED,
     lastNonDisabledType: INSERT_TYPE.INLINE, 
-    theme: 'dark',
+    theme: 'auto',
+    quickButton: true,
+    showRecent: true,
+    showQuickProfile: false,
+    wandHidden: [],
+    recentImages: [],
     promptInjection: {
         enabled: true,
         prompt: `<image_generation>\nWhen an image should be generated, insert exactly one structured image block at the end of the reply.\nUse this format:\n<autopic>\n<scene>background, location, mood, composition, camera distance, lighting, non-character situation tags</scene>\n<apchar ref="registered character name">temporary expression, pose, action, contextually adapted outfit, interaction tags only</apchar>\n<apchar>full visual tags for an unregistered character</apchar>\n<uc>optional negative prompt tags only when needed</uc>\n</autopic>\nRules:\n- Write image tags in English.\n- Do not write final NovelAI character prompts yourself; AutoPic will assemble them.\n- If a character is registered in AutoPic, use <apchar ref="name"> and do not repeat their base appearance tags.\n- If a character is not registered in AutoPic, use <apchar> with their full appearance tags.\n- Put background, place, mood, composition, count tags, and shared actions in <scene>.\n- Put character-specific pose, expression, action, and contextually adapted clothing in the matching <apchar> block.\n- If a registered character has an <apchar_outfit> field, treat it as their default clothing reference. Adapt it freely to the scene; do not copy it verbatim.\n- Do not use Character 1: labels inside <scene>.\n</image_generation>`,
@@ -836,7 +893,7 @@ function refreshNaiUI(options) {
         // NAI cfg_rescale UI 업데이트
         const nai = getNaiParams();
 		$('#nai_use_server_plugin').prop('checked', !!nai.useServerPlugin);
-		$('#nai_plugin_options').css({ opacity: nai.useServerPlugin ? '1' : '0.4', 'pointer-events': nai.useServerPlugin ? 'auto' : 'none' });
+		setSectionEnabled('#nai_plugin_options', !!nai.useServerPlugin || isDirect(nai));
         $('#nai_character_positions_ai_choice').prop('checked', !!nai.useCharacterPositionsAiChoice);
 		$('#nai_cfg_rescale').val(nai.cfg_rescale);
 		$('#nai_cfg_rescale_display').text(Number(nai.cfg_rescale).toFixed(2));
@@ -844,62 +901,570 @@ function refreshNaiUI(options) {
         $('#nai_seed_value').val(nai.seed ?? '');
         // Vibe Transfer UI 동기화
         $('#nai_vibe_enabled').prop('checked', !!nai.vibeEnabled);
-        $('#nai_vibe_options').css({ opacity: nai.vibeEnabled ? '1' : '0.4', 'pointer-events': nai.vibeEnabled ? 'auto' : 'none' });
+        setSectionEnabled('#nai_vibe_options', !!nai.vibeEnabled);
         renderVibeImageList();
         // 레퍼런스 이미지 (Director Reference) UI 동기화
         $('#nai_ref_enabled').prop('checked', !!nai.refEnabled);
-        $('#nai_ref_options').css({ opacity: nai.refEnabled ? '1' : '0.4', 'pointer-events': nai.refEnabled ? 'auto' : 'none' });
-        $('#nai_ref_mode').val(nai.refMode || 'character&style');
-        $('#nai_ref_strength').val(nai.refStrength);
-        $('#nai_ref_strength_display').text(Number(nai.refStrength).toFixed(2));
-        $('#nai_ref_fidelity').val(nai.refFidelity);
-        $('#nai_ref_fidelity_display').text(Number(nai.refFidelity).toFixed(2));
-        renderRefPreview();
-    void refreshDirectSettings(getNaiParams, options);
+        setSectionEnabled('#nai_ref_options', !!nai.refEnabled);
+        if (!isDirect(nai)) {
+            $('#nai_ref_help').text('참조할 그림의 캐릭터나 그림체를 따라 그립니다. 첫 번째 그림 한 장만 쓰며, 그림당 5 Anlas가 더 듭니다. Vibe와 함께 쓸 수 없습니다.');
+            renderReferences(document.getElementById('nai_ref_list'), nai, LEGACY_REFERENCES, persist);
+        }
+    void refreshDirectSettings(getNaiParams, persist, options).then(scheduleUiSync);
+}
+
+/** 지시문 칸을 저장된 값으로 채운다. 고쳐 쓰고 아직 저장하지 않은 글은 덮어쓰지 않는다. */
+function loadEditor(selector, value, force = false) {
+    const editor = $(selector), loaded = editor.data('loaded');
+    if (!force && (editor.is(':focus') || (loaded !== undefined && editor.val() !== loaded))) return;
+    editor.val(value).data('loaded', editor.val());
 }
 
 function updateUI() {
-    $('#autopic_menu_item').toggleClass(
-        'selected',
-        extension_settings[extensionName].insertType !== INSERT_TYPE.DISABLED,
-    );
+    applyTheme(currentTheme());
 
-    const currentTheme = extension_settings[extensionName].theme || 'dark';
-    applyTheme(currentTheme);
-
-    if ($('#image_generation_insert_type').length) {
-        if (!$('#prompt_injection_text').is(':focus')) {
-            updatePresetSelect();
+    if ($('#autopic_settings_container').length) {
+        // 설정 창을 누를 때마다 불린다. 고르는 중이거나 골라 둔 템플릿을 되돌리지 않는다.
+        if (!commonBeforePick && !$('#prompt_injection_text, #prompt_preset_select').is(':focus')) {
             renderCharacterLinkUI();
-
-            
-            $('#prompt_injection_text').val(extension_settings[extensionName].promptInjection.prompt);
         }
 
-        $('#image_generation_insert_type').val(extension_settings[extensionName].insertType);
         $('#prompt_injection_enabled').prop('checked', extension_settings[extensionName].promptInjection.enabled);
         $('#prompt_injection_regex').val(extension_settings[extensionName].promptInjection.regex);
         $('#prompt_injection_position').val(extension_settings[extensionName].promptInjection.position);
         $('#prompt_injection_depth').val(extension_settings[extensionName].promptInjection.depth);
         
         refreshNaiUI();
-        renderManualProfileSelect();
-        const manual = getManualParams();
+        const manual = getManualParams(), tagging = getTaggingParams();
+        renderProfileSelect('#autopic_manual_profile', manual.profileId);
+        loadEditor('#autopic_tagging_template', tagging.template);
         $('#autopic_manual_enabled').prop('checked', !!manual.enabled);
-        $('#autopic_manual_profile').val(manual.profileId || '');
         $('#autopic_manual_max_tokens').val(manual.maxTokens);
-        if (!$('#autopic_manual_template').is(':focus')) $('#autopic_manual_template').val(manual.template);
+        loadEditor('#autopic_manual_template', manual.template);
         for (const [placement, defaultPrompt] of Object.entries(MANUAL_PLACEMENT_PROMPTS)) {
-            const editor = $(`#autopic_manual_placement_${placement}`);
-            if (!editor.is(':focus')) editor.val(manual.placementTemplates?.[placement] ?? defaultPrompt);
+            loadEditor(`#autopic_manual_placement_${placement}`, manual.placementTemplates?.[placement] ?? defaultPrompt);
         }
-        if (!$('#autopic_outfit_template').is(':focus')) $('#autopic_outfit_template').val(extension_settings[extensionName].outfitPromptTemplate ?? OUTFIT_PROMPT);
+        loadEditor('#autopic_outfit_template', extension_settings[extensionName].outfitPromptTemplate ?? OUTFIT_PROMPT);
+    }
+    scheduleUiSync();
+}
 
+/** ST의 팝업은 문자열을 HTML로 읽는다. 이름이 들어가는 안내는 항상 텍스트로 넣는다. */
+function popupText(text) {
+    return el('div', '', text);
+}
 
-        $('.theme-dot').removeClass('active');
-        $(`.theme-dot[data-theme="${currentTheme}"]`).addClass('active');
+/** ST 팝업을 그대로 쓰되 바탕과 버튼까지 오토픽 디자인으로 그린다. */
+function createPopup(content, type, inputValue = '', options = {}) {
+    const popup = new Popup(content, type, inputValue, options);
+    popup.dlg.classList.add('ap-root', 'ap-popup', `theme-${currentTheme()}`);
+    popup.mainInput.classList.add('ap-input');
+    return popup;
+}
+function showPopup(...args) {
+    return createPopup(...args).show();
+}
+
+function currentTheme() {
+    const theme = extension_settings[extensionName]?.theme;
+    return THEMES.includes(theme) ? theme : 'dark';
+}
+
+// ── 화면 동기화 ──────────────────────────────────────────────
+// 설정은 여러 곳(설정 탭, 빠른 패널, 마술봉 메뉴)에서 바뀐다. 저장할 때마다 한 번에 맞춘다.
+let uiSyncTimer = 0;
+function scheduleUiSync() {
+    if (uiSyncTimer) return;
+    uiSyncTimer = setTimeout(() => { uiSyncTimer = 0; syncAutopicUi(); }, 0);
+}
+function persist() {
+    saveSettingsDebounced();
+    scheduleUiSync();
+}
+
+const styles = createStyleController({
+    getNai: getNaiParams, isDirect,
+    getSettings: () => currentDirectSettings(getNaiParams),
+    getSd: () => extension_settings.sd,
+    getFolders: () => styleFolders(),
+    selectSdStyle(name) {
+        const select = $('#sd_style');
+        if (!select.find('option').filter((_, option) => option.value === name).length) {
+            toastr.warning('ST 이미지 생성 확장을 켠 뒤 다시 선택해 주세요.', '오토픽');
+            return;
+        }
+        select.val(name).trigger('change');
+        scheduleUiSync();
+    },
+    drafts: createPromptDrafts(getNaiParams),
+    save: persist,
+    refresh: refreshNaiUI,
+    askConfirm: name => showPopup(popupText(`그림체 ‘${name}’을(를) 삭제할까요? 지금 설정값은 그대로 남습니다.`), POPUP_TYPE.CONFIRM, '', { okButton: '삭제', cancelButton: '취소' }),
+    askName: name => showPopup(popupText('그림체의 새 이름'), POPUP_TYPE.INPUT, name, { okButton: '변경', cancelButton: '취소' }),
+});
+
+// 한 번에 한 장씩 만든다. NovelAI는 동시 요청을 거절하고, 기존 /sd 경로는 전역 값을 함께 쓴다.
+const generation = { queue: Promise.resolve(), active: false, waiting: 0, startedAt: 0 };
+
+function getUiState() {
+    const settings = extension_settings[extensionName];
+    const nai = getNaiParams();
+    const live = nai.directSettings?.[nai.generationMode] || {};
+    const enabled = settings.insertType !== INSERT_TYPE.DISABLED;
+    return {
+        theme: currentTheme(),
+        showButton: settings.quickButton !== false,
+        showRecent: settings.showRecent !== false,
+        showProfile: settings.showQuickProfile === true,
+        profiles: connectionProfiles(),
+        manualProfile: liveProfileId(getManualParams().profileId),
+        enabled,
+        insertType: enabled ? settings.insertType : settings.lastNonDisabledType || INSERT_TYPE.INLINE,
+        modeText: INSERT_LABELS[enabled ? settings.insertType : settings.lastNonDisabledType] || INSERT_LABELS.inline,
+        style: styles.view(),
+        activity: generation.active ? { startedAt: generation.startedAt, waiting: generation.waiting } : null,
+        size: resolutionPreset(live.width ?? RESOLUTION_PRESETS.portrait.width, live.height ?? RESOLUTION_PRESETS.portrait.height),
+        seed: String(nai.seed ?? ''),
+        seedLocked: !!nai.seedEnabled,
+        recent: Array.isArray(settings.recentImages) ? settings.recentImages : [],
+    };
+}
+
+function syncAutopicUi() {
+    if (!extension_settings[extensionName]) return;
+    const state = getUiState(), { style } = state;
+    quickPanel.render();
+    updateToggleButtonStyle();
+    const root = document.getElementById('autopic_settings_container');
+    if (!root?.childElementCount) return;
+    $('#ap_header_status').text(`${state.enabled ? '켜짐' : '꺼짐'} · ${styleStateText(style)}`);
+    $('#autopic_enabled').prop('checked', state.enabled);
+    $('#autopic_insert_type [data-insert]').each(function () { this.setAttribute('aria-pressed', String(this.dataset.insert === state.insertType)); });
+    $('#autopic_quick_enabled').prop('checked', state.showButton);
+    $('#autopic_recent_enabled').prop('checked', state.showRecent);
+    $('#autopic_quick_profile_enabled').prop('checked', state.showProfile);
+    $('#autopic_settings_container [data-wand]').each(function () { this.checked = !wandHidden().includes(this.dataset.wand); });
+    $('.ap-theme').each(function () { this.setAttribute('aria-pressed', String(this.dataset.theme === state.theme)); });
+    renderStylePicker(document.getElementById('autopic_style_picker'), style, { onPick: pickStyle, onClear: styles.clear, onGallery: openStyleGallery });
+    $('#autopic_style_undo').prop('hidden', !style.canUndo).find('span').text(style.canUndo ? `이전: ${style.canUndo}` : '');
+    $('#autopic_style_modified').prop('hidden', !(style.direct && style.modified));
+    $('#autopic_style_tools button').prop('disabled', !style.active);
+    void renderReadiness();
+}
+
+let readinessRun = 0;
+async function renderReadiness() {
+    const run = ++readinessRun;
+    const settings = extension_settings[extensionName], nai = getNaiParams();
+    const items = [];
+    if (isDirect(nai)) {
+        try { await getDirectModels(); items.push([true, 'AutoPic 서버 플러그인에 연결됨']); }
+        catch (error) { items.push([false, 'AutoPic 서버 플러그인에 연결할 수 없음', error.message]); }
+        if (run !== readinessRun) return;
+    } else if (SlashCommandParser.commands['sd']) items.push([true, 'ST 이미지 생성 확장으로 그립니다']);
+    else items.push([false, 'ST 이미지 생성 확장이 꺼져 있음', '확장을 켜거나 그림체 탭에서 NovelAI 직접 생성을 선택하세요.']);
+
+    const mainApi = getContext().mainApi;
+    if (!settings.promptInjection.enabled) items.push([false, 'AI에게 지시문을 보내지 않음', '지시문 탭에서 켜야 AI가 그림 태그를 만듭니다.']);
+    else if (!String(settings.promptInjection.prompt || '').trim()) items.push([false, '지시문이 비어 있음', '지시문 탭에서 템플릿을 고르세요.']);
+    else if (mainApi && mainApi !== 'openai') items.push([false, '현재 API에는 지시문이 전달되지 않음', '자동 생성 지시문은 Chat Completion 연결에서만 전달됩니다.']);
+    else items.push([true, settings.insertType === INSERT_TYPE.DISABLED ? '지시문 준비됨 (자동 생성을 켜면 보냅니다)' : 'AI에게 그림 지시문을 보내는 중']);
+
+    if (getContext().powerUserSettings?.trim_sentences) items.push([false, 'ST의 ‘불완전한 문장 자르기’가 켜져 있음', '그림 태그까지 잘라 그림이 안 나올 수 있습니다. ST 설정에서 꺼 주세요.']);
+
+    const problems = items.filter(([ok]) => !ok);
+    if (!problems.length) items.splice(0, items.length, [true, '그릴 준비가 됐습니다']);
+    else items.splice(0, items.length, ...problems);
+    const list = document.getElementById('autopic_readiness');
+    const signature = JSON.stringify(items);
+    if (!list || list.dataset.signature === signature) return;
+    list.dataset.signature = signature;
+    list.replaceChildren(...items.map(([ok, title, help]) => {
+        const row = el('li', ok ? '' : 'is-warn'), copy = el('span', '', title);
+        const mark = el('i', `fa-solid ${ok ? 'fa-circle-check' : 'fa-triangle-exclamation'}`);
+        mark.setAttribute('aria-hidden', 'true');
+        if (help) copy.append(el('small', '', help));
+        row.append(mark, copy);
+        return row;
+    }));
+}
+
+function pickStyle(id) {
+    styles.pick(id);
+}
+
+function rememberRecentImage(src, style) {
+    if (typeof src !== 'string' || src.startsWith('data:') || src.length > 600) return;
+    const settings = extension_settings[extensionName];
+    const previous = Array.isArray(settings.recentImages) ? settings.recentImages : [];
+    settings.recentImages = [{ src, style: style || '', at: Date.now() }, ...previous.filter(item => item.src !== src)].slice(0, MAX_RECENT_IMAGES);
+    persist();
+}
+
+function saveStyleCover(src, id) {
+    try {
+        const name = styles.setCover(src, id);
+        toastr.success(src ? `‘${name}’의 표지를 바꿨습니다.` : `‘${name}’의 표지를 없앴습니다.`, '오토픽');
+    } catch (error) { toastr.warning(error.message, '오토픽'); }
+}
+
+/** 최근에 만든 그림의 그림체 이름. 메시지에 이름이 저장되지 않은 예전 그림에 쓴다. */
+function recentImageStyle(src) {
+    const key = imageKey(src);
+    return getUiState().recent.find(item => imageKey(item.src) === key)?.style || '';
+}
+
+/** 그림 크게 보기. 처음에는 화면에 맞추고, 그림을 누르면 원본 크기로 바꾼다. */
+async function openImageView(src, styleName) {
+    const root = el('div', 'ap-dialog'), frame = el('div', 'ap-image-frame'), image = el('img', 'ap-image-view'), info = el('p', 'ap-help ap-image-info');
+    const describe = () => {
+        const { naturalWidth: width, naturalHeight: height } = image;
+        const scaled = width > image.clientWidth + 1 || frame.classList.contains('is-original');
+        frame.classList.toggle('can-zoom', scaled);
+        info.textContent = [styleName && `그림체: ${styleName}`, width && `${width} × ${height}`, scaled && (frame.classList.contains('is-original') ? '누르면 화면에 맞추기' : '누르면 원본 크기')].filter(Boolean).join(' · ');
+    };
+    image.alt = '크게 보는 그림';
+    image.addEventListener('load', describe);
+    image.addEventListener('error', () => { info.textContent = '그림 파일을 찾지 못했습니다.'; });
+    image.addEventListener('click', () => {
+        if (!frame.classList.contains('can-zoom')) return;
+        frame.classList.toggle('is-original');
+        describe();
+    });
+    image.src = src;
+    frame.append(image);
+    root.append(frame, info);
+    const style = styles.view();
+    const popup = createPopup(root, POPUP_TYPE.TEXT, '', {
+        okButton: '닫기', allowVerticalScrolling: true, onOpen: describe,
+        customButtons: [
+            { text: 'Seed 고정', result: POPUP_RESULT.CUSTOM1 },
+            ...(style.direct && style.active ? [{ text: `‘${style.active.name}’ 표지로`, result: POPUP_RESULT.CUSTOM2 }] : []),
+        ],
+    });
+    popup.dlg.classList.add('ap-viewer');
+    popup.dlg.addEventListener('click', event => { if (event.target === popup.dlg) popup.complete(POPUP_RESULT.CANCELLED); });
+    const result = await popup.show();
+    if (result === POPUP_RESULT.CUSTOM1) await saveSeedFromImageSrc(src);
+    if (result === POPUP_RESULT.CUSTOM2) saveStyleCover(src);
+}
+
+function openChatImage(image) {
+    const message = getContext().chat?.[Number(image.closest('.mes')?.getAttribute('mesid'))], src = image.getAttribute('src');
+    if (!message || !src) return;
+    const slot = slotRecord(message, image.getAttribute('data-autopic-slot'));
+    void openImageView(src, slot?.style || imageStyle(message, src) || recentImageStyle(src));
+}
+
+/** 완성됐지만 넣을 자리가 없어진 그림은 알림을 눌러 볼 수 있게 한다. */
+function offerLostImage(src) {
+    toastr.warning('그림은 완성됐지만 답변이나 채팅이 바뀌어 넣지 않았습니다. 여기를 누르면 그림을 볼 수 있습니다.', '오토픽', { timeOut: 20000, extendedTimeOut: 10000, onclick: () => void openImageView(src, recentImageStyle(src)) });
+}
+
+/** 표지 후보: 최근에 만든 그림과 지금 채팅에 들어 있는 삽화. */
+function coverCandidates() {
+    const chat = [];
+    for (const message of getContext().chat || []) {
+        if (message.is_user) continue;
+        chat.push(...gallerySources(message), ...slotIds(message.mes).map(id => slotRecord(message, id)?.src));
+        for (const [tag] of String(message.mes || '').matchAll(/<img\b[^>]*data-autopic-id[^>]*>/gi)) chat.push(/\bsrc="([^"]+)"/i.exec(tag)?.[1]);
+    }
+    const sources = [...getUiState().recent.map(item => item.src), ...chat.reverse()];
+    return [...new Set(sources.filter(src => typeof src === 'string' && src && !src.startsWith('data:')))].slice(0, 60);
+}
+
+/** 파일이 남아 있는 후보만 최근 것부터 고른다. */
+async function existingCovers() {
+    const sources = coverCandidates(), found = [];
+    while (sources.length && found.length < MAX_COVER_CHOICES) {
+        const group = sources.splice(0, MAX_COVER_CHOICES), missing = await Promise.all(group.map(isMissingFile));
+        found.push(...group.filter((_, index) => !missing[index]));
+    }
+    return found.slice(0, MAX_COVER_CHOICES);
+}
+
+/** 고른 파일은 표지 크기로 줄여 ST의 그림 폴더에 저장한다. 원본 파일은 건드리지 않는다. */
+async function uploadStyleCover(file) {
+    if (!file.type.startsWith('image/')) throw new Error('그림 파일만 고를 수 있습니다.');
+    let bitmap;
+    try { bitmap = await createImageBitmap(file); }
+    catch { throw new Error('이 그림 파일은 열 수 없습니다. PNG, JPG, WebP로 다시 시도해 주세요.'); }
+    const scale = Math.min(1, 640 / Math.max(bitmap.width, bitmap.height));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+    canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    bitmap.close();
+    return saveBase64AsFile(canvas.toDataURL('image/png').split(',')[1], 'AutoPic', `cover_${createAutopicId()}`, 'png');
+}
+
+async function chooseStyleCover(id) {
+    const view = styles.view();
+    const target = id ? view.styles.find(style => style.id === id) : view.active;
+    if (!target) return;
+    const root = el('div', `ap-root ap-dialog theme-${currentTheme()}`);
+    const file = el('input'), upload = el('button', 'ap-button ap-primary', '내 파일에서 고르기'), tools = el('div', 'ap-button-row');
+    file.type = 'file';
+    file.accept = 'image/*';
+    file.hidden = true;
+    upload.type = 'button';
+    tools.append(upload, file);
+    root.append(dialogTitle(`‘${target.name}’ 표지`), tools);
+    const popup = createPopup(root, POPUP_TYPE.TEXT, '', { okButton: '닫기', allowVerticalScrolling: true });
+    const choose = src => { saveStyleCover(src, target.id); void popup.complete(POPUP_RESULT.AFFIRMATIVE); };
+    upload.addEventListener('click', () => file.click());
+    file.addEventListener('change', async () => {
+        if (!file.files[0]) return;
+        upload.disabled = true;
+        try { choose(await uploadStyleCover(file.files[0])); }
+        catch (error) { toastr.error(error.message, '오토픽'); }
+        finally { upload.disabled = false; file.value = ''; }
+    });
+    if (target.cover) {
+        const clear = el('button', 'ap-button ap-danger', '표지 없애기');
+        clear.type = 'button';
+        clear.addEventListener('click', () => choose(''));
+        tools.append(clear);
+    }
+    const sources = await existingCovers();
+    root.append(el('p', 'ap-help', sources.length ? '또는 최근 삽화에서 고르세요.' : '고를 수 있는 삽화가 없습니다. 내 파일에서 골라 주세요.'));
+    const grid = el('div', 'ap-cover-grid');
+    for (const src of sources) {
+        const node = el('button', 'ap-cover-item'), image = el('img');
+        node.type = 'button';
+        node.setAttribute('aria-label', '이 삽화를 표지로');
+        image.loading = 'lazy';
+        image.alt = '';
+        image.addEventListener('error', () => node.remove(), { once: true });
+        image.src = src;
+        node.append(image);
+        node.addEventListener('click', () => choose(src));
+        grid.append(node);
+    }
+    root.append(grid);
+    await popup.show();
+}
+
+const askText = (title, value = '') => showPopup(popupText(title), POPUP_TYPE.INPUT, value, { okButton: '확인', cancelButton: '취소' });
+const askYes = text => showPopup(popupText(text), POPUP_TYPE.CONFIRM, '', { okButton: '확인', cancelButton: '취소' });
+const folderDialogs = { askName: askText, askConfirm: askYes, warn: text => toastr.warning(text, '오토픽') };
+
+async function pickFolderItems({ folder, rows, what, fallbackIcon }) {
+    const root = el('div', `ap-root ap-dialog theme-${currentTheme()}`);
+    const picker = createFolderPicker({ rows, fallbackIcon, placeholder: `${what} 이름 찾기` });
+    root.append(dialogTitle(`‘${folder.name}’에 넣을 ${what}`), picker.root);
+    return await showPopup(root, POPUP_TYPE.CONFIRM, '', { okButton: '저장', cancelButton: '취소', wide: true }) ? picker.picked : null;
+}
+
+/** 외형을 뽑을 페르소나를 프로필 사진과 이름으로 고른다. */
+async function pickPersonas(rows) {
+    const root = el('div', `ap-root ap-dialog theme-${currentTheme()}`);
+    // 이미 고른 사람을 맨 위에 둔다.
+    const settings = extension_settings[extensionName];
+    const picker = createFolderPicker({
+        rows: [...rows].sort((a, b) => b.inside - a.inside), fallbackIcon: 'fa-user', placeholder: '페르소나 이름 찾기', list: true,
+        flat: settings.personaList === true, onFlat: on => { settings.personaList = on; persist(); },
+    });
+    root.append(dialogTitle('외형을 뽑을 페르소나'), picker.root);
+    const popup = createPopup(root, POPUP_TYPE.CONFIRM, '', { okButton: '고르기', cancelButton: '취소' });
+    popup.dlg.classList.add('ap-popup-narrow');
+    return await popup.show() ? picker.picked : null;
+}
+
+const styleFolders = () => getNaiParams().styleFolders?.[getNaiParams().generationMode] ?? [];
+
+async function openStyleGallery() {
+    const settings = extension_settings[extensionName];
+    const root = el('div', `ap-root ap-dialog theme-${currentTheme()}`);
+    // 3.2.0 전에 그린 그림은 최근 그림에 남은 그림체 이름으로 찾아 준다.
+    const getView = () => {
+        const view = styles.view(), recent = getUiState().recent;
+        for (const style of view.styles) style.lastImage ||= recent.find(item => item.style === style.name)?.src;
+        return view;
+    };
+    const gallery = createStyleGallery({
+        getView, sort: settings.styleSort,
+        onSort: value => { settings.styleSort = value; persist(); },
+        onPick: id => { pickStyle(id); gallery.render(); },
+        onClear: () => { styles.clear(); gallery.render(); },
+        onCover: async id => { await chooseStyleCover(id); gallery.render(); },
+        // 지운 그림이 표지였다면 잊고, 다음에 그린 그림을 표지로 삼는다.
+        onBroken: src => void isMissingFile(src),
+        folders: createFolders({
+            ...folderDialogs, getFolders: styleFolders, getItems: () => stylesFor(getNaiParams()),
+            describe: items => {
+                const images = new Map(getView().styles.map(style => [style.id, style.cover || style.lastImage]));
+                return items.map(({ id, name }) => ({ name, image: images.get(id) }));
+            },
+            pickItems: options => pickFolderItems({ ...options, what: '그림체', fallbackIcon: 'fa-palette' }),
+            setFolders: list => { const nai = getNaiParams(); nai.styleFolders = { ...nai.styleFolders, [nai.generationMode]: list }; },
+            changed: () => { persist(); gallery.render(); },
+        }),
+    });
+    root.append(dialogTitle('그림체 목록'), gallery.root);
+    await showPopup(root, POPUP_TYPE.TEXT, '', { okButton: '닫기', wide: true, allowVerticalScrolling: true });
+}
+
+/** 카드·추가·이 채팅의 월드인포. */
+function linkedWorldInfo({ avatar, card }) {
+    const file = avatar.replace(/\.[^/.]+$/, '');
+    const extra = world_info?.charLore?.find(item => item.name === file)?.extraBooks || [];
+    return [...new Set([card.data?.extensions?.world, ...extra, getContext().chatMetadata?.[METADATA_KEY]])].filter(name => name && world_names?.includes(name));
+}
+
+/** 외형을 뽑을 수 있는 내 페르소나. 지금 쓰는 것이 맨 앞에 온다. */
+function taggerPersonas() {
+    forgetPictures();
+    return Object.entries(power_user.personas || {}).map(([avatar, name]) => {
+        const saved = power_user.persona_descriptions?.[avatar] || {}, current = avatar === user_avatar;
+        const book = current ? power_user.persona_description_lorebook : saved.lorebook;
+        return {
+            id: avatar, name, current, title: saved.title || '', image: getThumbnailUrl('persona', avatar),
+            text: String((current ? power_user.persona_description : saved.description) || '').replace(/\{\{user\}\}/gi, () => name),
+            book: world_names?.includes(book) ? book : '',
+        };
+    }).sort((a, b) => b.current - a.current || a.name.localeCompare(b.name));
+}
+
+/** 같은 이름은 바꾸고 새 이름은 뒤에 넣는다. folder는 { id } 또는 새로 만들 { name }이고, 없으면 원래 자리에 둔다. */
+function saveAppearances(avatar, people, folder = {}) {
+    const same = item => item.name.toLocaleLowerCase() === folder.name?.toLocaleLowerCase();
+    const folderId = folder.name ? characterFolders.list().find(same)?.id ?? characterFolders.create(folder.name) : folder.id;
+    const target = folderId && characterFolders.list().find(item => item.id === folderId);
+    if (target) target.closed = false;
+    const table = extension_settings[extensionName].characterPrompts ??= {}, next = [...table[avatar] ?? []];
+    for (const entry of people) {
+        const person = target ? { ...entry, folder: folderId } : entry;
+        const index = next.findIndex(item => item.name?.trim().toLocaleLowerCase() === person.name.toLocaleLowerCase());
+        if (index >= 0) next[index] = { ...next[index], ...person };
+        else next.push({ uc: '', ...person, enabled: true });
+    }
+    table[avatar] = next;
+    persist();
+    renderCharacterPrompts({ force: true });
+    toastr.success(target ? `${people.length}명의 외형을 ‘${target.name}’ 폴더에 넣었습니다.` : `${people.length}명의 외형을 넣었습니다.`, '오토픽');
+}
+
+async function openAppearanceImport(file) {
+    const character = getCharacterPromptOwner();
+    if (!file || !character) return;
+    const { avatar, name } = character, $button = $('#autopic_appearance_image').prop('disabled', true);
+    try {
+        if (file.size > MAX_IMAGE_BYTES) throw new Error('40MB 이하의 이미지를 선택해 주세요.');
+        const { data } = await readMetadataBuffer(await file.arrayBuffer());
+        const people = metadataCharacters(data), base = data.v4_prompt?.caption?.base_caption ?? data.prompt ?? data.input;
+        const whole = !people.length;
+        if (whole && !(typeof base === 'string' && base.trim())) throw new Error('이 그림에서 프롬프트를 찾지 못했습니다.');
+        const popup = {};
+        const root = createAppearanceImportDialog({
+            owner: name, fileName: file.name, whole, people: whole ? [{ prompt: base, uc: '' }] : people,
+            existing: extension_settings[extensionName].characterPrompts?.[avatar] ?? [],
+            onSave: chosen => { saveAppearances(avatar, chosen); void popup.current.complete(POPUP_RESULT.AFFIRMATIVE); },
+        });
+        root.classList.add(`theme-${currentTheme()}`);
+        popup.current = createPopup(root, POPUP_TYPE.TEXT, '', { okButton: '닫기', wide: true, allowVerticalScrolling: true });
+        await popup.current.show();
+    } catch (error) {
+        toastr.error(error.message, '오토픽');
+    } finally {
+        $button.prop('disabled', !getCharacterPromptOwner());
     }
 }
+
+async function openCharacterTagger() {
+    const character = getCharacterPromptOwner();
+    if (!character) return;
+    const { avatar, card } = character, { substituteParams } = getContext();
+    const embedded = card.data?.character_book?.entries, linked = linkedWorldInfo(character);
+    const EMBEDDED = '카드에 들어 있는 월드인포';
+    const toEntries = entries => Object.values(entries || {})
+        .map((entry, index) => ({
+            id: entry.uid ?? entry.id ?? index, content: String(entry.content || ''), order: entry.displayIndex ?? index,
+            title: entry.comment || entry.name || [entry.key ?? entry.keys ?? []].flat().join(', ') || '이름 없는 항목',
+            disabled: entry.disable === true || entry.enabled === false,
+        }))
+        .filter(entry => entry.content.trim()).sort((a, b) => a.order - b.order);
+    const current = () => extension_settings[extensionName].characterPrompts?.[avatar] ?? [];
+    const popup = {};
+    const dialog = createTaggerDialog({
+        name: character.name, profile: profileText(card), personas: taggerPersonas(), pickPersonas,
+        messages: (getContext().chat || []).map((message, id) => ({ id, name: message.name || '', text: message.mes, hidden: message.is_system })).filter(message => !message.hidden),
+        cleanMessage: text => stripAutopicRuntimeMarkup(removeManualArtifacts(text)),
+        existing: current, folders: characterFolders.list, books: linked.length || !embedded?.length ? linked : [EMBEDDED], allBooks: [...(world_names || [])],
+        loadBook: async name => toEntries(name === EMBEDDED ? embedded : (await loadWorldInfo(name))?.entries),
+        substitute: text => substituteParams(String(text || '')),
+        getTemplate: () => getTaggingParams().template,
+        connection: {
+            fill: select => renderProfileSelect(select, getTaggingParams().profileId),
+            setProfile: id => { getTaggingParams().profileId = id; persist(); },
+            tokens: () => getTaggingParams().maxTokens,
+            setTokens: value => { getTaggingParams().maxTokens = value >= 256 ? value : TAGGING_DEFAULTS.maxTokens; persist(); },
+        },
+        request: prompt => {
+            const { profileId, maxTokens } = getTaggingParams();
+            return requestManualPrompt({ profileId: liveProfileId(profileId), prompt, maxTokens, generateRaw, profileService: ConnectionManagerRequestService });
+        },
+        onSave: (people, folder) => {
+            saveAppearances(avatar, people, folder);
+            void popup.current.complete(POPUP_RESULT.AFFIRMATIVE);
+        },
+    });
+    dialog.root.classList.add(`theme-${currentTheme()}`);
+    popup.current = createPopup(dialog.root, POPUP_TYPE.TEXT, '', { okButton: '닫기', wide: true, allowVerticalScrolling: true });
+    popup.current.buttonControls.prepend(dialog.summary);
+    popup.current.buttonControls.append(dialog.run);
+    await popup.current.show();
+    dialog.cancel();
+}
+
+function setGenerationEnabled(enabled) {
+    const settings = extension_settings[extensionName];
+    if (enabled === (settings.insertType !== INSERT_TYPE.DISABLED)) return;
+    if (enabled) settings.insertType = settings.lastNonDisabledType || INSERT_TYPE.INLINE;
+    else { settings.lastNonDisabledType = settings.insertType; settings.insertType = INSERT_TYPE.DISABLED; }
+    persist();
+}
+
+/** 마지막 답변의 수동 생성 창을 연다. */
+function drawLastReply() {
+    const chat = getContext().chat || [];
+    const index = chat.findLastIndex(message => !message.is_user && !message.is_system && String(message.mes || '').trim());
+    if (index < 0) { toastr.info('그릴 답변이 없습니다.', '오토픽'); return; }
+    void handleManualGenerate(index);
+}
+
+const quickPanel = createQuickPanel({
+    getState: getUiState,
+    actions: {
+        settings: () => openAutopicSettings(),
+        undo: () => styles.undo(),
+        setEnabled: setGenerationEnabled,
+        pickStyle,
+        clearStyle: () => styles.clear(),
+        openGallery: () => openStyleGallery(),
+        setSize(name) {
+            const nai = getNaiParams();
+            if (!isDirect(nai)) return;
+            nai.directSettings = { ...nai.directSettings, [nai.generationMode]: { ...nai.directSettings?.[nai.generationMode], ...RESOLUTION_PRESETS[name] } };
+            persist();
+            refreshNaiUI();
+        },
+        setSeedLock(locked) {
+            getNaiParams().seedEnabled = locked;
+            syncNaiSeedUi();
+            persist();
+        },
+        setManualProfile(id) {
+            getManualParams().profileId = id;
+            persist();
+            renderProfileSelect('#autopic_manual_profile', id);
+        },
+        draw: drawLastReply,
+        reroll: () => void handleLastImageReroll(),
+        openRecent: item => void openImageView(item.src, item.style),
+        brokenRecent: src => void isMissingFile(src),
+    },
+});
 
 async function offerBuiltInPromptPresetUpdateIfNeeded() {
     const settings = extension_settings[extensionName];
@@ -916,11 +1481,11 @@ async function offerBuiltInPromptPresetUpdateIfNeeded() {
     const previousStructuredBlocksPrompt = settings.promptPresets["Structured Blocks"];
     const previousStrictTagBlocksPrompt = settings.promptPresets["Strict Tag Blocks"];
 
-    const shouldOverwrite = await callGenericPopup(
-        'AutoPic built-in prompt presets were updated.\n\nOverwrite "Structured Blocks" and "Strict Tag Blocks" with the latest defaults?\n\nCustom presets with other names will not be touched.',
+    const shouldOverwrite = await showPopup(
+        '오토픽 기본 템플릿이 새로 바뀌었습니다.\n\n‘Structured Blocks’와 ‘Strict Tag Blocks’를 최신 내용으로 바꿀까요?\n\n직접 만든 다른 템플릿은 그대로 둡니다.',
         POPUP_TYPE.CONFIRM,
         '',
-        { okButton: 'Overwrite', cancelButton: 'Keep mine' },
+        { okButton: '최신으로 바꾸기', cancelButton: '그대로 두기' },
     );
 
     settings.builtInPromptUpdateOfferVersion = BUILT_IN_PROMPT_UPDATE_OFFER_VERSION;
@@ -937,12 +1502,12 @@ async function offerBuiltInPromptPresetUpdateIfNeeded() {
             settings.promptInjection.prompt = STRICT_TAG_BLOCKS_PROMPT;
         }
 
-        toastr.success('AutoPic default prompts updated.');
+        toastr.success('기본 템플릿을 최신 내용으로 바꿨습니다.');
     } else {
-        toastr.info('AutoPic default prompt update skipped.');
+        toastr.info('기본 템플릿을 그대로 두었습니다.');
     }
 
-    saveSettingsDebounced();
+    persist();
 }
 
 async function loadSettings() {
@@ -984,9 +1549,8 @@ async function loadSettings() {
             extension_settings[extensionName].promptPresets["Strict Tag Blocks"] = STRICT_TAG_BLOCKS_PROMPT;
             extension_settings[extensionName].strictTagBlocksPromptVersion = STRICT_TAG_BLOCKS_PROMPT_VERSION;
         }
-        if (!extension_settings[extensionName].linkedPresets) {
-            extension_settings[extensionName].linkedPresets = {};
-        }
+        extension_settings[extensionName].linkedPresets ??= {};
+        extension_settings[extensionName].characterPrompts ??= {};
         // naiParams 초기화
         if (!extension_settings[extensionName].naiParams) {
             extension_settings[extensionName].naiParams = { ...NAI_DEFAULTS };
@@ -1071,93 +1635,137 @@ function scheduleBuiltInPromptPresetUpdateOffer() {
 async function createSettings(settingsHtml) {
     if (!$('#autopic_settings_container').length) {
         $('#extensions_settings2').append(
-            '<div id="autopic_settings_container" class="extension_container"></div>',
+            '<div id="autopic_settings_container" class="extension_container ap-root"></div>',
         );
     }
 
     $('#autopic_settings_container').empty().append(settingsHtml);
-    localizeSettingsLabels();
     bindCharacterPromptFiles();
     bindManualPresetSelection(document.getElementById('autopic_manual_preset'), {
         getManualParams, getContext, save: saveSettingsDebounced,
     });
 
 
-    $(document).off('click', '.image-gen-nav-item').on('click', '.image-gen-nav-item', function() {
-        $('.image-gen-nav-item').removeClass('active');
-        $(this).addClass('active');
-        const targetTabId = $(this).data('tab');
-        $('.image-gen-tab-content').removeClass('active');
-        $('#' + targetTabId).addClass('active');
-        
-        if (targetTabId === 'tab-gen-linking') renderCharacterLinkUI();
-        if (targetTabId === 'tab-gen-templates') renderCharacterPrompts();
+    $('#autopic_settings_container .ap-tab').on('click', function () { selectSettingsTab(this.dataset.tab); });
+    $('.ap-tabs').on('keydown', function (event) {
+        const step = { ArrowRight: 1, ArrowLeft: -1 }[event.key];
+        if (!step) return;
+        const tabs = [...this.children], next = tabs[(tabs.indexOf(document.activeElement) + step + tabs.length) % tabs.length];
+        event.preventDefault();
+        selectSettingsTab(next.dataset.tab);
+        next.focus();
     });
 
-    $(document).off('click', '.nai-param-nav-item').on('click', '.nai-param-nav-item', function() {
-        const targetTabId = $(this).data('nai-tab');
-        const $container = $(this).closest('#nai_plugin_options');
-        $container.find('.nai-param-nav-item').removeClass('active');
-        $(this).addClass('active');
-        $container.find('.nai-param-tab-content').removeClass('active');
-        $container.find('#' + targetTabId).addClass('active');
+    $('#autopic_enabled').on('change', function () { setGenerationEnabled(this.checked); });
+    $('#autopic_insert_type').on('click', '[data-insert]', function () {
+        const settings = extension_settings[extensionName];
+        settings.lastNonDisabledType = this.dataset.insert;
+        if (settings.insertType !== INSERT_TYPE.DISABLED) settings.insertType = this.dataset.insert;
+        persist();
+    });
+    $('#autopic_quick_enabled').on('change', function () {
+        extension_settings[extensionName].quickButton = this.checked;
+        persist();
+    });
+    $('#autopic_settings_container').on('change', '[data-wand]', function () {
+        const others = wandHidden().filter(id => id !== this.dataset.wand);
+        extension_settings[extensionName].wandHidden = this.checked ? others : [...others, this.dataset.wand];
+        persist();
+        placeWandButtons();
+    });
+    $('#autopic_recent_enabled').on('change', function () {
+        extension_settings[extensionName].showRecent = this.checked;
+        persist();
+    });
+    $('#autopic_quick_profile_enabled').on('change', function () {
+        extension_settings[extensionName].showQuickProfile = this.checked;
+        persist();
+    });
+    $('.ap-theme').on('click', function () {
+        extension_settings[extensionName].theme = this.dataset.theme;
+        applyTheme(this.dataset.theme);
+        persist();
     });
 
+    // ── 그림체 ──────────────────────────────────────────────
+    const styleStatus = (text, error = false) => $('#nai_style_status').text(text).prop('hidden', !text).toggleClass('is-error', error);
+    const runStyleAction = async (work, message) => {
+        try { await work(); styleStatus(message || ''); }
+        catch (error) { styleStatus(error.message, true); }
+    };
+    const styleActions = {
+        update: [() => styles.update(), '바뀐 값을 저장했습니다.'],
+        revert: [() => styles.revert()],
+        rename: [() => styles.rename()],
+        remove: [() => styles.remove()],
+    };
+    $('#tab-gen-style').on('click', '[data-style-action]', function () { void runStyleAction(...styleActions[this.dataset.styleAction]); });
+    $('#autopic_style_undo button').on('click', () => runStyleAction(() => styles.undo()));
+    $('#autopic_style_new').on('submit', function (event) {
+        event.preventDefault();
+        const input = $('#nai_style_name'), name = String(input.val()).trim();
+        void runStyleAction(() => { styles.create(name); input.val(''); }, `‘${name}’을(를) 저장했습니다.`);
+    });
 
-    $('#image_generation_insert_type').on('change', function () {
-        extension_settings[extensionName].insertType = $(this).val();
-        updateUI();
-        saveSettingsDebounced();
-    });
-    $(document).on('click', '.theme-dot', function() {
-        const selectedTheme = $(this).data('theme');
-        extension_settings[extensionName].theme = selectedTheme;
-        applyTheme(selectedTheme);
-        
-        $('.theme-dot').removeClass('active');
-        $(this).addClass('active');
-        
-        saveSettingsDebounced();
-    });
     $('#prompt_injection_enabled').on('change', function () {
         extension_settings[extensionName].promptInjection.enabled = $(this).prop('checked');
-        saveSettingsDebounced();
+        persist();
     });
     $('#autopic_manual_enabled').on('change', function () {
         getManualParams().enabled = $(this).prop('checked');
-        saveSettingsDebounced();
+        persist();
         initializeAllManualButtons();
     });
     $('#autopic_manual_profile').on('change', function () {
         getManualParams().profileId = String($(this).val() || '');
-        saveSettingsDebounced();
+        persist();
     });
     $('#autopic_manual_max_tokens').on('input', function () {
         const value = Number($(this).val());
         getManualParams().maxTokens = Number.isFinite(value) && value > 0 ? value : MANUAL_DEFAULTS.maxTokens;
-        saveSettingsDebounced();
+        persist();
     });
     $('#autopic_manual_template_save').on('click', () => {
         const value = String($('#autopic_manual_template').val() || '').trim();
         if (!value) return toastr.warning('수동 생성 지시문을 입력해 주세요.');
         getManualParams().template = value;
-        saveSettingsDebounced();
+        loadEditor('#autopic_manual_template', value, true);
+        persist();
         toastr.success('수동 생성 전용 지시문을 저장했습니다.');
     });
     $('#autopic_manual_template_reset').on('click', () => {
         getManualParams().template = MANUAL_GENERATION_PROMPT;
-        $('#autopic_manual_template').val(MANUAL_GENERATION_PROMPT);
-        saveSettingsDebounced();
+        loadEditor('#autopic_manual_template', MANUAL_GENERATION_PROMPT, true);
+        persist();
     });
     $('#autopic_outfit_template_save').on('click', () => {
         extension_settings[extensionName].outfitPromptTemplate = String($('#autopic_outfit_template').val() || '').trim();
-        saveSettingsDebounced();
+        loadEditor('#autopic_outfit_template', extension_settings[extensionName].outfitPromptTemplate, true);
+        persist();
         toastr.success('옷차림 프롬프트 템플릿을 저장했습니다.');
     });
     $('#autopic_outfit_template_reset').on('click', () => {
         extension_settings[extensionName].outfitPromptTemplate = OUTFIT_PROMPT;
-        $('#autopic_outfit_template').val(OUTFIT_PROMPT);
-        saveSettingsDebounced();
+        loadEditor('#autopic_outfit_template', OUTFIT_PROMPT, true);
+        persist();
+    });
+    $('#add_char_folder_btn').on('click', () => void characterFolders.add());
+    $('#autopic_move_persona').on('click', movePersonaAppearances);
+    $('#autopic_tag_character').on('click', () => void openCharacterTagger());
+    $('#autopic_appearance_image').on('click', () => $('#autopic_appearance_image_file').trigger('click'));
+    $('#autopic_appearance_image_file').on('change', function () { const file = this.files?.[0]; this.value = ''; void openAppearanceImport(file); });
+    $('#autopic_tagging_save').on('click', () => {
+        const value = String($('#autopic_tagging_template').val() || '').trim();
+        if (!value) return toastr.warning('외형 뽑기 지시문을 입력해 주세요.');
+        getTaggingParams().template = value;
+        loadEditor('#autopic_tagging_template', value, true);
+        persist();
+        toastr.success('외형 뽑기 지시문을 저장했습니다.');
+    });
+    $('#autopic_tagging_reset').on('click', () => {
+        getTaggingParams().template = CHARACTER_TAG_PROMPT;
+        loadEditor('#autopic_tagging_template', CHARACTER_TAG_PROMPT, true);
+        persist();
     });
     for (const [placement, defaultPrompt] of Object.entries(MANUAL_PLACEMENT_PROMPTS)) {
         const id = `#autopic_manual_placement_${placement}`;
@@ -1166,33 +1774,29 @@ async function createSettings(settingsHtml) {
             if (!prompt) return toastr.warning('삽화 배치 지시문을 입력해 주세요.');
             const manual = getManualParams();
             manual.placementTemplates = { ...manual.placementTemplates, [placement]: prompt };
-            saveSettingsDebounced();
+            loadEditor(id, prompt, true);
+            persist();
             toastr.success('삽화 배치 지시문을 저장했습니다.');
         });
         $(id + '_reset').on('click', () => {
             const manual = getManualParams();
             manual.placementTemplates = { ...manual.placementTemplates, [placement]: defaultPrompt };
-            $(id).val(defaultPrompt);
-            saveSettingsDebounced();
+            loadEditor(id, defaultPrompt, true);
+            persist();
         });
     }
 
     $('#prompt_injection_text').on('input', function () {
-        const currentVal = $(this).val();
-        const context = getContext();
-        const charId = context.characterId;
+        const settings = extension_settings[extensionName], { promptInjection, promptPresets } = settings, currentVal = $(this).val();
+        const linked = settings.linkedPresets[getCharacterPromptOwner()?.avatar];
+        // 전용 템플릿을 보며 고칠 때만 그 템플릿에 쓴다. 다른 템플릿을 골라 고치는 것은 공통 지시문이다.
+        if (linked && promptPresets[linked] !== undefined && $('#prompt_preset_select').val() === linked) {
+            if (settings.activePromptPreset === linked && promptInjection.prompt === promptPresets[linked]) promptInjection.prompt = currentVal;
+            promptPresets[linked] = currentVal;
+        } else promptInjection.prompt = currentVal;
 
-        extension_settings[extensionName].promptInjection.prompt = currentVal;
-
-        if (charId && characters[charId]) {
-            const avatarFile = characters[charId].avatar;
-            const linkedPresetName = extension_settings[extensionName].linkedPresets[avatarFile];
-            if (linkedPresetName && extension_settings[extensionName].promptPresets[linkedPresetName] !== undefined) {
-                extension_settings[extensionName].promptPresets[linkedPresetName] = currentVal;
-            }
-        }
-
-        saveSettingsDebounced();
+        persist();
+        renderPromptStatus();
     });
 
     $('#prompt_preset_select').on('change', function() {
@@ -1202,20 +1806,18 @@ async function createSettings(settingsHtml) {
         const presets = extension_settings[extensionName].promptPresets;
         if (presets && presets[selectedKey] !== undefined) {
             const content = presets[selectedKey];
-            
+            rememberCommonPrompt();
             $('#prompt_injection_text').val(content);
             extension_settings[extensionName].promptInjection.prompt = content;
-            saveSettingsDebounced();
+            extension_settings[extensionName].activePromptPreset = selectedKey;
+            persist();
+            renderPromptStatus();
         }
     });
-    $('#add_new_prompt_preset').on('click', function() {
-        $('#prompt_preset_select').val(""); 
-        $('#prompt_injection_text').val(""); 
-        extension_settings[extensionName].promptInjection.prompt = ""; 
-        saveSettingsDebounced();
-        
-        $('#prompt_injection_text').focus();
-        toastr.info("내용을 입력한 후 저장 버튼을 누르면 새 템플릿이 생성됩니다.");
+    $('#add_new_prompt_preset').on('click', async function() {
+        const name = String(await showPopup(popupText('새 템플릿 이름 (지금 내용을 복사해서 시작합니다)'), POPUP_TYPE.INPUT, '', { okButton: '만들기', cancelButton: '취소' }) || '').trim();
+        if (!name) return;
+        createPromptPreset(name);
     });
 
     $('#rename_prompt_preset').on('click', async function() {
@@ -1225,14 +1827,19 @@ async function createSettings(settingsHtml) {
             return;
         }
 
-        const newName = await callGenericPopup(
-            `'${oldName}'의 새 이름을 입력하세요:`,
+        const newName = await showPopup(
+            popupText(`‘${oldName}’의 새 이름`),
             POPUP_TYPE.INPUT,
-            oldName
+            oldName,
+            { okButton: '변경', cancelButton: '취소' },
         );
 
         if (newName && newName.trim() && newName.trim() !== oldName) {
             const cleanNewName = newName.trim();
+            if (extension_settings[extensionName].promptPresets[cleanNewName] !== undefined) {
+                toastr.error('이미 존재하는 이름입니다.');
+                return;
+            }
             const content = extension_settings[extensionName].promptPresets[oldName];
 
             extension_settings[extensionName].promptPresets[cleanNewName] = content;
@@ -1242,10 +1849,11 @@ async function createSettings(settingsHtml) {
             for (const avatar in linked) {
                 if (linked[avatar] === oldName) linked[avatar] = cleanNewName;
             }
+            if (extension_settings[extensionName].activePromptPreset === oldName) extension_settings[extensionName].activePromptPreset = cleanNewName;
 
-            saveSettingsDebounced();
-            updatePresetSelect();
-            $('#prompt_preset_select').val(cleanNewName);
+            persist();
+            renderCharacterLinkUI();
+            updatePresetSelect(cleanNewName);
             toastr.success("템플릿 이름이 변경되었습니다.");
         }
     });
@@ -1261,30 +1869,12 @@ async function createSettings(settingsHtml) {
 
         if (selectedKey) {
             extension_settings[extensionName].promptPresets[selectedKey] = currentPrompt;
-            saveSettingsDebounced();
+            persist();
+            renderPromptStatus();
             toastr.success(`'${selectedKey}' 저장 완료`);
         } else {
-            const name = await callGenericPopup(
-                `새 템플릿의 이름을 입력하세요:`,
-                POPUP_TYPE.INPUT,
-                "",
-                { okButton: "저장", cancelButton: "취소" }
-            );
-
-            if (name && name.trim()) {
-                const cleanName = name.trim();
-                if (extension_settings[extensionName].promptPresets[cleanName]) {
-                    toastr.error("이미 존재하는 이름입니다.");
-                    return;
-                }
-
-                extension_settings[extensionName].promptPresets[cleanName] = currentPrompt;
-                saveSettingsDebounced();
-                
-                updatePresetSelect();
-                $('#prompt_preset_select').val(cleanName);
-                toastr.success(`새 템플릿 '${cleanName}' 생성 완료`);
-            }
+            const name = String(await showPopup(popupText('새 템플릿 이름'), POPUP_TYPE.INPUT, '', { okButton: '저장', cancelButton: '취소' }) || '').trim();
+            if (name) createPromptPreset(name);
         }
     });
 
@@ -1294,59 +1884,49 @@ async function createSettings(settingsHtml) {
             toastr.warning("삭제할 템플릿을 선택해주세요.");
             return;
         }
-        const confirm = await callGenericPopup(
-            `정말로 '${selectedKey}' 템플릿을 삭제하시겠습니까?`,
-            POPUP_TYPE.CONFIRM
+        const confirm = await showPopup(
+            popupText(`템플릿 ‘${selectedKey}’을(를) 삭제할까요? 이 템플릿을 쓰던 곳은 공통 지시문이나 기본 지시문으로 돌아갑니다.`),
+            POPUP_TYPE.CONFIRM, '', { okButton: '삭제', cancelButton: '취소' },
         );
         if (confirm) {
-            delete extension_settings[extensionName].promptPresets[selectedKey];
-            saveSettingsDebounced();
-            updatePresetSelect();
-            $('#prompt_injection_text').val("");
-            extension_settings[extensionName].promptInjection.prompt = "";
-            toastr.success(`'${selectedKey}' 템플릿이 삭제되었습니다.`);
+            const settings = extension_settings[extensionName];
+            const wasCommon = settings.activePromptPreset === selectedKey || settings.promptInjection.prompt === settings.promptPresets[selectedKey];
+            delete settings.promptPresets[selectedKey];
+            for (const avatar of Object.keys(settings.linkedPresets)) if (settings.linkedPresets[avatar] === selectedKey) delete settings.linkedPresets[avatar];
+            // 공통 지시문으로 쓰던 템플릿이면 기본으로 돌린다. 빈 지시문으로 남기면 자동 생성이 이유 없이 멈춘 것처럼 보인다.
+            if (wasCommon) {
+                settings.promptInjection.prompt = STRUCTURED_BLOCKS_PROMPT;
+                settings.activePromptPreset = 'Structured Blocks';
+            }
+            persist();
+            renderCharacterLinkUI();
+            toastr.success('템플릿을 삭제했습니다.');
         }
     });
 
     $('#gen-save-char-link-btn').on('click', onSaveCharLink);
     $('#gen-remove-char-link-btn').on('click', onRemoveCharLink);
-    $('#gen-toggle-linked-list-btn').on('click', function() {
-        const $list = $('#gen-linked-char-list-container');
-        if ($list.is(':visible')) {
-            $list.slideUp(200);
-        } else {
-            renderAllLinkedPresetsList();
-            $list.slideDown(200);
-        }
-    });
-    $('#gen-open-storage-mgmt-btn').off('click').on('click', function() {
-        const $list = $('#gen-storage-mgmt-list-container');
-        if ($list.is(':visible')) {
-            $list.slideUp(200);
-        } else {
-            renderStorageManagementList();
-            $list.slideDown(200);
-        }
-    });
+    $('#gen-linked-details').on('toggle', function () { if (this.open) renderAllLinkedPresetsList(); });
+    $('#gen-storage-details').on('toggle', function () { if (this.open) renderStorageManagementList(); });
 
     $('#prompt_injection_regex').on('input', function () {
         extension_settings[extensionName].promptInjection.regex = $(this).val();
-        saveSettingsDebounced();
+        persist();
     });
 
     $('#prompt_injection_position').on('change', function () {
         extension_settings[extensionName].promptInjection.position = $(this).val();
-        saveSettingsDebounced();
+        persist();
     });
 
     $('#prompt_injection_depth').on('input', function () {
         const value = parseInt(String($(this).val()));
         extension_settings[extensionName].promptInjection.depth = isNaN(value) ? 0 : value;
-        saveSettingsDebounced();
+        persist();
     });
 
     // ── NAI cfg_rescale 바인딩 ────────────────────────────────
-    bindDirectSettings(getNaiParams, saveSettingsDebounced, refreshNaiUI);
+    bindDirectSettings(getNaiParams, persist, refreshNaiUI, scheduleUiSync);
 	$('#nai_use_server_plugin').on('change', function() {
 		const enabled = $(this).prop('checked');
 		const nai = getNaiParams();
@@ -1354,33 +1934,25 @@ async function createSettings(settingsHtml) {
 		nai.useServerPlugin = enabled;
 		nai.useNaiRescale = enabled;
 
-		$('#nai_plugin_options').css({
-			opacity: enabled ? '1' : '0.4',
-			'pointer-events': enabled ? 'auto' : 'none',
-		});
+		setSectionEnabled('#nai_plugin_options', enabled);
 
-		$('#nai-params-card').css(
-			'opacity',
-			enabled && extension_settings?.sd?.source === 'novel' ? '1' : '0.5',
-		);
-
-		saveSettingsDebounced();
+		persist();
 	});
 
 	$('#nai_cfg_rescale').on('input', function() {
 		const val = parseFloat($(this).val());
 		getNaiParams().cfg_rescale = isNaN(val) ? 0 : val;
 		$('#nai_cfg_rescale_display').text(getNaiParams().cfg_rescale.toFixed(2));
-		saveSettingsDebounced();
+		persist();
 	});
     $('#nai_seed_enabled').on('change', function() {
         getNaiParams().seedEnabled = $(this).prop('checked');
-        saveSettingsDebounced();
+        persist();
     });
     $('#nai_seed_value').on('input', function() {
         const value = String($(this).val() ?? '').trim();
         getNaiParams().seed = value;
-        saveSettingsDebounced();
+        persist();
     });
     $('#nai_seed_clear_btn').on('click', function(e) {
         e.preventDefault();
@@ -1389,12 +1961,12 @@ async function createSettings(settingsHtml) {
         nai.seedEnabled = false;
         $('#nai_seed_value').val('');
         $('#nai_seed_enabled').prop('checked', false);
-        saveSettingsDebounced();
+        persist();
     });
     $('#nai_character_positions_ai_choice').on('change', function() {
         getNaiParams().useCharacterPositionsAiChoice = $(this).prop('checked');
         syncCharacterPositionVisibility(getNaiParams());
-        saveSettingsDebounced();
+        persist();
     });
     // ─────────────────────────────────────────────────────────
 
@@ -1408,7 +1980,7 @@ async function createSettings(settingsHtml) {
             nai.refEnabled = false;
             toastr.info('레퍼런스와 Vibe는 함께 사용할 수 없어 레퍼런스를 껐습니다.');
         }
-        saveSettingsDebounced();
+        persist();
         updateUI();
     });
 
@@ -1430,7 +2002,7 @@ async function createSettings(settingsHtml) {
                     return;
                 }
                 nai.vibeImages.push({ base64, infoExtracted: isDirect(nai) ? 0.7 : 1.0, strength: 0.6 });
-                saveSettingsDebounced();
+                persist();
                 renderVibeImageList();
             };
             reader.readAsDataURL(file);
@@ -1444,7 +2016,7 @@ async function createSettings(settingsHtml) {
         if (Array.isArray(nai.vibeImages)) {
             const wasFavorite = !!nai.vibeImages[idx]?.favorite;
             nai.vibeImages.splice(idx, 1);
-            saveSettingsDebounced();
+            persist();
             renderVibeImageList();
             // 즐겨찾기였던 항목을 삭제했으면 서버 즐겨찾기 목록도 정리
             if (wasFavorite) syncFavoritesToServer(true);
@@ -1458,7 +2030,7 @@ async function createSettings(settingsHtml) {
         if (nai.vibeImages?.[idx]) {
             nai.vibeImages[idx].infoExtracted = isNaN(val) ? 1.0 : val;
             $(this).closest('.nai-vibe-item').find('.nai-vibe-info-display').text(val.toFixed(2));
-            saveSettingsDebounced();
+            persist();
         }
     });
 
@@ -1469,7 +2041,7 @@ async function createSettings(settingsHtml) {
         if (nai.vibeImages?.[idx]) {
             nai.vibeImages[idx].strength = isNaN(val) ? 0.6 : val;
             $(this).closest('.nai-vibe-item').find('.nai-vibe-strength-display').text(val.toFixed(2));
-            saveSettingsDebounced();
+            persist();
         }
     });
 
@@ -1493,52 +2065,21 @@ async function createSettings(settingsHtml) {
             nai.vibeEnabled = false;
             toastr.info('Vibe와 레퍼런스는 함께 사용할 수 없어 Vibe를 껐습니다.');
         }
-        saveSettingsDebounced();
+        persist();
         updateUI();
     });
 
-    $(document).on('click', '#nai_ref_add_btn', function() {
-        const $input = $('<input type="file" accept="image/*">');
-        $input.on('change', function(e) {
-            const file = e.target.files?.[0];
-            if (!file) return;
-            const reader = new FileReader();
-            reader.onload = async function(ev) {
-                // ★ NAI Director Reference는 허용 캔버스 크기로 레터박스된 이미지만 받는다.
-                const base64 = await letterboxToReferenceCanvas(ev.target.result);
-                if (!base64) return;
-                getNaiParams().refImage = base64;
-                saveSettingsDebounced();
-                renderRefPreview();
-            };
-            reader.readAsDataURL(file);
-        });
-        $input.trigger('click');
-    });
-
-    $(document).on('click', '#nai_ref_remove_btn', function() {
-        getNaiParams().refImage = '';
-        saveSettingsDebounced();
-        renderRefPreview();
-    });
-
-    $('#nai_ref_mode').on('change', function() {
-        getNaiParams().refMode = $(this).val() || 'character&style';
-        saveSettingsDebounced();
-    });
-
-    $('#nai_ref_strength').on('input', function() {
-        const val = parseFloat($(this).val());
-        getNaiParams().refStrength = isNaN(val) ? 1.0 : val;
-        $('#nai_ref_strength_display').text(getNaiParams().refStrength.toFixed(2));
-        saveSettingsDebounced();
-    });
-
-    $('#nai_ref_fidelity').on('input', function() {
-        const val = parseFloat($(this).val());
-        getNaiParams().refFidelity = isNaN(val) ? 1.0 : val;
-        $('#nai_ref_fidelity_display').text(getNaiParams().refFidelity.toFixed(2));
-        saveSettingsDebounced();
+    $('#nai_ref_add_btn').on('click', () => $('#nai_ref_file').trigger('click'));
+    $('#nai_ref_file').on('change', async function () {
+        const files = [...this.files], nai = getNaiParams();
+        this.value = '';
+        for (const file of files) {
+            if (nai.refImages.length >= 16) { toastr.warning('참조 이미지는 최대 16장입니다.', '오토픽'); break; }
+            try { await addReferenceFile(nai, file, saveBase64AsFile); }
+            catch (error) { toastr.error(error.message, '오토픽'); }
+        }
+        persist();
+        refreshNaiUI();
     });
     // ─────────────────────────────────────────────────────────
 
@@ -1572,7 +2113,7 @@ async function toggleVibeFavorite(idx) {
         vibe.favorite = !turningOn;   // 실패 시 롤백
         return;
     }
-    saveSettingsDebounced();
+    persist();
     renderVibeImageList();
     toastr.success(turningOn ? '즐겨찾기에 추가했습니다 (재시작해도 Anlas 유지).' : '즐겨찾기를 해제했습니다.');
 }
@@ -1606,121 +2147,61 @@ async function syncFavoritesToServer(silent = false) {
     }
 }
 
-// NAI Director Reference가 허용하는 캔버스 크기 (width x height)
-const ACCEPTED_REFERENCE_SIZES = [[1024, 1536], [1536, 1024], [1472, 1472]];
-
-function chooseReferenceCanvas(w, h) {
-    const aspect = w / h;
-    let best = ACCEPTED_REFERENCE_SIZES[0];
-    let bestDiff = Infinity;
-    for (const [cw, ch] of ACCEPTED_REFERENCE_SIZES) {
-        const diff = Math.abs((cw / ch) - aspect);
-        if (diff < bestDiff) { bestDiff = diff; best = [cw, ch]; }
-    }
-    return best;
-}
-
-/**
- * 업로드 이미지를 가장 비율이 가까운 허용 캔버스 크기로 스케일 후 검은 배경에 레터박스.
- * 반환값은 data URL 접두사를 제거한 base64 (PNG).
- */
-function letterboxToReferenceCanvas(dataUrl) {
-    return new Promise((resolve) => {
-        try {
-            const img = new Image();
-            img.onload = function() {
-                const [tw, th] = chooseReferenceCanvas(img.width, img.height);
-                const scale = Math.min(tw / img.width, th / img.height);
-                const nw = Math.max(1, Math.round(img.width * scale));
-                const nh = Math.max(1, Math.round(img.height * scale));
-                const canvas = document.createElement('canvas');
-                canvas.width = tw;
-                canvas.height = th;
-                const ctx = canvas.getContext('2d');
-                ctx.fillStyle = '#000';
-                ctx.fillRect(0, 0, tw, th);
-                ctx.drawImage(img, Math.floor((tw - nw) / 2), Math.floor((th - nh) / 2), nw, nh);
-                resolve(canvas.toDataURL('image/png').split(',')[1]);
-            };
-            img.onerror = function() {
-                // 캔버스 처리 실패 시 원본 base64라도 사용
-                resolve(typeof dataUrl === 'string' ? dataUrl.split(',')[1] : '');
-            };
-            img.src = dataUrl;
-        } catch (_) {
-            resolve(typeof dataUrl === 'string' ? dataUrl.split(',')[1] : '');
-        }
-    });
-}
-
-const referencePreviewCache = new WeakMap();
-function renderRefPreview() {
-    const $preview = $('#nai_ref_preview');
-    if (!$preview.length) return;
-    const nai = getNaiParams();
-    if (referencePreviewCache.has($preview[0]) && referencePreviewCache.get($preview[0]) === nai.refImage) return;
-    referencePreviewCache.set($preview[0], nai.refImage);
-    if (nai.refImage) {
-        $preview.html(`
-            <img loading="lazy" decoding="async" src="data:image/png;base64,${nai.refImage}" style="width:96px; height:96px; object-fit:cover; border-radius:8px; border:1px solid var(--ap-border); flex-shrink:0;">
-            <button id="nai_ref_remove_btn" class="gen-btn gen-btn-red" style="padding:4px 10px; font-size:0.72rem; align-self:flex-start;">삭제</button>
-        `);
-    } else {
-        $preview.html('<div style="text-align:center; color:var(--ap-text-vague); font-size:0.8rem; padding:12px;">등록된 레퍼런스 이미지가 없습니다.</div>');
-    }
-}
-
 /** -------------------------------------------------------
  * 캐릭터 연동 로직
  * ------------------------------------------------------- */
 
+/** 이 봇에서 다른 템플릿을 고르기 전의 공통 지시문. 고른 것을 이 봇에만 연결하면 되돌린다. */
+let commonBeforePick = null;
+function rememberCommonPrompt() {
+    const { promptInjection, activePromptPreset } = extension_settings[extensionName];
+    commonBeforePick ??= { prompt: promptInjection.prompt, preset: activePromptPreset };
+}
+
+function getLinkedPreset(avatar) {
+    const settings = extension_settings[extensionName];
+    const name = settings.linkedPresets?.[avatar];
+    return name && settings.promptPresets[name] ? name : '';
+}
+
+function renderPromptStatus() {
+    const settings = extension_settings[extensionName];
+    const character = getCharacterPromptOwner();
+    const selected = String($('#prompt_preset_select').val() || '');
+    const linked = character && getLinkedPreset(character.avatar);
+    const modified = selected && settings.promptPresets[selected] !== $('#prompt_injection_text').val();
+    const text = linked ? (selected === linked ? `${character.name}에 연결됨` : `${character.name}은(는) ‘${linked}’ 사용 중`) : modified ? '수정됨 · 저장 안 함' : selected ? '사용 중' : '저장 안 한 내용';
+    $('#prompt_edit_status').text(text).toggleClass('is-warn', !linked && (!!modified || !selected)).toggleClass('is-on', !!linked || (!!selected && !modified));
+}
+
+function createPromptPreset(name) {
+    const settings = extension_settings[extensionName];
+    if (settings.promptPresets[name] !== undefined) { toastr.error('이미 존재하는 이름입니다.'); return; }
+    rememberCommonPrompt();
+    settings.promptPresets[name] = settings.promptInjection.prompt = String($('#prompt_injection_text').val() || '');
+    settings.activePromptPreset = name;
+    persist();
+    updatePresetSelect(name);
+    toastr.success(`새 템플릿 '${name}'을(를) 만들었습니다.`);
+}
+
 function renderCharacterLinkUI() {
-    const context = getContext();
-    const charId = context.characterId;
-    const $statusBadge = $('#prompt_edit_status');
-    
-    if (!charId || !characters[charId]) {
-        $('#gen-char-link-info-area').html('<span style="color: var(--color-text-vague);">캐릭터 정보를 불러올 수 없습니다.</span>');
-        $('#gen-save-char-link-btn').prop('disabled', true);
-        $statusBadge.text('전역 설정 편집 중').css('color', 'var(--ap-text-vague)');
-        return;
-    }
+    const character = getCharacterPromptOwner();
+    const $info = $('#gen-char-link-info-area');
+    $('#gen-save-char-link-btn').prop('disabled', !character);
+    const linkedPreset = character && getLinkedPreset(character.avatar);
+    $('#gen-remove-char-link-btn').prop('hidden', !linkedPreset);
 
-    const character = characters[charId];
-    const avatarFile = character.avatar;
-    const linkedPreset = extension_settings[extensionName].linkedPresets[avatarFile];
-
-    let statusHtml = `<strong>현재 캐릭터:</strong> ${character.name}<br>`;
-    
-    if (linkedPreset && extension_settings[extensionName].promptPresets[linkedPreset]) {
-        statusHtml += `<strong>연동된 템플릿:</strong> <span style="color: var(--accent-color); font-weight: bold;">${linkedPreset}</span>`;
-        $('#gen-remove-char-link-btn').show();
-        
-        // 상태 표시줄 업데이트
-        $statusBadge.html(`<i class="fa-solid fa-link"></i> ${character.name} 연동 템플릿 편집 중`).css('color', 'var(--ap-accent)');
-        
-        const presetContent = extension_settings[extensionName].promptPresets[linkedPreset];
-
-        if (!$('#prompt_injection_text').is(':focus')) {
-            extension_settings[extensionName].promptInjection.prompt = presetContent;
-            $('#prompt_injection_text').val(presetContent);
-            updatePresetSelect(linkedPreset);
-        }
-    } 
-    else {
-        statusHtml += `<strong>연동 상태:</strong> <span style="color: var(--color-text-vague);">없음 (전역 설정 사용 중)</span>`;
-        $('#gen-remove-char-link-btn').hide();
-        
-        // 상태 표시줄 업데이트
-        $statusBadge.text('전역 설정 편집 중').css('color', 'var(--ap-text-vague)');
-        
-        if (!$('#prompt_injection_text').is(':focus')) {
-            updatePresetSelect();
-        }
-    }
-
-    $('#gen-char-link-info-area').html(statusHtml);
-    $('#gen-save-char-link-btn').prop('disabled', false);
+    if (!character) {
+        $info.text('캐릭터와 대화를 시작하면 전용 지시문을 연결할 수 있습니다.');
+    } else $info.text(linkedPreset
+        ? `${character.name}에게는 항상 ‘${linkedPreset}’ 템플릿을 씁니다.`
+        : `${character.name}에게 연결된 템플릿이 없습니다. 위에서 고른 지시문을 씁니다.`);
+    if ($('#prompt_injection_text').is(':focus')) return;
+    // 전용 템플릿은 칸에 보여 주기만 한다. 공통 지시문에 옮겨 적으면 연결하지 않은 봇까지 그 지시문을 쓰게 된다.
+    const { promptPresets, promptInjection } = extension_settings[extensionName];
+    $('#prompt_injection_text').val(linkedPreset ? promptPresets[linkedPreset] : promptInjection.prompt);
+    updatePresetSelect(linkedPreset || null);
 }
 
 
@@ -1739,48 +2220,28 @@ function renderVibeImageList() {
     $list.empty();
 
     if (images.length === 0) {
-        $list.append('<div style="text-align:center; color:var(--ap-text-vague); font-size:0.8rem; padding:12px;">등록된 Vibe 이미지가 없습니다.</div>');
+        $list.append('<p class="ap-empty">등록한 Vibe 이미지가 없습니다.</p>');
         return;
     }
 
     images.forEach((vibe, idx) => {
-        const preview = vibe.base64
-            ? `<img loading="lazy" decoding="async" src="data:image/png;base64,${vibe.base64}" style="width:64px; height:64px; object-fit:cover; border-radius:6px; flex-shrink:0; border:1px solid var(--ap-border);">`
-            : `<div style="width:64px; height:64px; background:var(--ap-bg-input); border-radius:6px; border:1px dashed var(--ap-border); flex-shrink:0;"></div>`;
-
         const infoVal = typeof vibe.infoExtracted === 'number' ? vibe.infoExtracted : 1.0;
         const strengthVal = typeof vibe.strength === 'number' ? vibe.strength : 0.6;
         const isFav = !!vibe.favorite;
-        const starIcon = isFav ? 'fa-solid' : 'fa-regular';
-        const starColor = isFav ? '#f1c40f' : 'var(--ap-text-vague)';
-
         $list.append(`
-            <div class="nai-vibe-item" style="display:flex; gap:10px; align-items:flex-start; background:var(--ap-bg-item); padding:10px; border-radius:8px; border:1px solid var(--ap-border);">
-                ${preview}
-                <div style="flex:1; display:flex; flex-direction:column; gap:6px;">
-                    <div style="display:flex; justify-content:space-between; align-items:center;">
-                        <span style="font-size:0.78rem; font-weight:bold; color:var(--ap-accent);">Vibe #${idx + 1}</span>
-                        <div style="display:flex; gap:6px; align-items:center;">
-                            <button id="nai_vibe_fav_${idx}" class="nai-vibe-fav-btn" data-idx="${idx}" title="즐겨찾기 (재시작해도 Anlas 유지, 최대 4개)" style="background:none; border:none; cursor:pointer; padding:2px 4px; font-size:0.9rem; color:${starColor};">
-                                <i class="${starIcon} fa-star"></i>
-                            </button>
-                            <button class="nai-vibe-remove-btn gen-btn gen-btn-red" data-idx="${idx}" style="padding:2px 8px; font-size:0.7rem;">삭제</button>
+            <div class="nai-vibe-item">
+                ${vibe.base64 ? `<img loading="lazy" decoding="async" alt="Vibe 이미지 ${idx + 1}" src="data:image/png;base64,${vibe.base64}">` : ''}
+                <div class="ap-vibe-fields">
+                    <div class="ap-title-row"><strong>Vibe ${idx + 1}</strong>
+                        <div class="ap-button-row">
+                            <button type="button" class="nai-vibe-fav-btn ap-icon-button" data-idx="${idx}" aria-pressed="${isFav}" title="즐겨찾기 (재시작해도 Anlas 유지, 최대 4개)" aria-label="즐겨찾기"><i class="${isFav ? 'fa-solid' : 'fa-regular'} fa-star" aria-hidden="true"></i></button>
+                            <button type="button" class="nai-vibe-remove-btn ap-icon-button ap-danger" data-idx="${idx}" title="삭제" aria-label="Vibe ${idx + 1} 삭제"><i class="fa-solid fa-trash-can" aria-hidden="true"></i></button>
                         </div>
                     </div>
-                    <div>
-                        <div style="display:flex; justify-content:space-between;">
-                            <span style="font-size:0.75rem; color:var(--ap-text-vague);">Info Extracted</span>
-                            <span class="nai-vibe-info-display" style="font-size:0.75rem; font-weight:bold; color:var(--ap-accent);">${infoVal.toFixed(2)}</span>
-                        </div>
-                        <input type="range" class="nai-vibe-info-slider neo-range-slider" data-idx="${idx}" min="0" max="1" step="0.01" value="${infoVal}" style="width:100%; accent-color:var(--ap-accent);">
-                    </div>
-                    <div>
-                        <div style="display:flex; justify-content:space-between;">
-                            <span style="font-size:0.75rem; color:var(--ap-text-vague);">Strength</span>
-                            <span class="nai-vibe-strength-display" style="font-size:0.75rem; font-weight:bold; color:var(--ap-accent);">${strengthVal.toFixed(2)}</span>
-                        </div>
-                        <input type="range" class="nai-vibe-strength-slider neo-range-slider" data-idx="${idx}" min="0" max="1" step="0.01" value="${strengthVal}" style="width:100%; accent-color:var(--ap-accent);">
-                    </div>
+                    <div class="ap-title-row"><span>정보 추출</span><span class="nai-vibe-info-display ap-value">${infoVal.toFixed(2)}</span></div>
+                    <input type="range" class="nai-vibe-info-slider ap-range" data-idx="${idx}" min="0" max="1" step="0.01" value="${infoVal}" aria-label="Vibe ${idx + 1} 정보 추출">
+                    <div class="ap-title-row"><span>강도</span><span class="nai-vibe-strength-display ap-value">${strengthVal.toFixed(2)}</span></div>
+                    <input type="range" class="nai-vibe-strength-slider ap-range" data-idx="${idx}" min="0" max="1" step="0.01" value="${strengthVal}" aria-label="Vibe ${idx + 1} 강도">
                 </div>
             </div>
         `);
@@ -1788,10 +2249,19 @@ function renderVibeImageList() {
 }
 
 function getCharacterPromptOwner() {
-    const context = getContext();
-    const charId = context.characterId ?? characters.findIndex(c => c.avatar === context.character?.avatar);
-    return characters[charId];
+    const card = currentCharacter();
+    return card ? { avatar: card.avatar, name: card.name, card } : null;
 }
+
+const characterFolders = createFolders({
+    ...folderDialogs,
+    describe: items => items.map(item => ({ name: item.name?.trim() || '이름 없음' })),
+    pickItems: options => pickFolderItems({ ...options, what: '캐릭터', fallbackIcon: 'fa-user' }),
+    getFolders: () => extension_settings[extensionName].characterFolders?.[getCharacterPromptOwner()?.avatar] ?? [],
+    setFolders: list => { (extension_settings[extensionName].characterFolders ??= {})[getCharacterPromptOwner().avatar] = list; },
+    getItems: () => extension_settings[extensionName].characterPrompts?.[getCharacterPromptOwner()?.avatar] ?? [],
+    changed: () => { persist(); renderCharacterPrompts({ force: true }); },
+});
 
 function bindCharacterPromptFiles() {
     const input = document.getElementById('autopic_character_prompt_file');
@@ -1805,7 +2275,8 @@ function bindCharacterPromptFiles() {
         const entries = extension_settings[extensionName].characterPrompts?.[character.avatar] ?? [];
         try {
             const name = (character.name || 'character').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_');
-            download(serializeCharacterPrompts(entries), `${name}-autopic-prompts.json`, 'application/json');
+            const names = new Map(characterFolders.list().map(folder => [folder.id, folder.name]));
+            download(serializeCharacterPrompts(entries.map(entry => ({ ...entry, folder: names.get(entry.folder) }))), `${name}-autopic-prompts.json`, 'application/json');
         } catch (error) {
             toastr.error(error.message);
         }
@@ -1832,7 +2303,7 @@ function bindCharacterPromptFiles() {
             const before = JSON.stringify(currentEntries);
             const message = document.createElement('div');
             message.textContent = `${name || avatar}에 프롬프트 ${entries.length}개를 가져옵니다. 기존 ${currentEntries.length}개 뒤에 추가하거나 기존 목록을 교체할 수 있습니다.`;
-            const choice = await callGenericPopup(message, POPUP_TYPE.CONFIRM, '', {
+            const choice = await showPopup(message, POPUP_TYPE.CONFIRM, '', {
                 okButton: false,
                 cancelButton: '취소',
                 defaultResult: POPUP_RESULT.NEGATIVE,
@@ -1848,8 +2319,12 @@ function bindCharacterPromptFiles() {
             if (choice === POPUP_RESULT.CUSTOM2 && JSON.stringify(current) !== before) {
                 throw new Error('기존 목록이 바뀌었습니다. 파일을 다시 선택해 주세요.');
             }
+            // 파일에는 폴더 이름이 들어 있다. 같은 이름의 폴더가 있으면 거기에 넣는다.
+            for (const entry of entries) {
+                if (entry.folder) entry.folder = characterFolders.list().find(folder => folder.name === entry.folder)?.id ?? characterFolders.create(entry.folder);
+            }
             table[avatar] = choice === POPUP_RESULT.CUSTOM1 ? [...current, ...entries] : entries;
-            saveSettingsDebounced();
+            persist();
             renderCharacterPrompts({ force: true });
             toastr.success(`캐릭터 외형 프롬프트 ${entries.length}개를 가져왔습니다.`);
         } catch (error) {
@@ -1858,6 +2333,27 @@ function bindCharacterPromptFiles() {
             importing = false;
         }
     });
+}
+
+/** 3.3~3.6에는 페르소나 외형을 따로 저장했다. 남아 있으면 지금 봇의 목록으로 옮길 수 있게 한다. */
+function oldPersonaAppearances() {
+    const key = PERSONA_KEY + user_avatar;
+    return { key, entries: extension_settings[extensionName].characterPrompts?.[key] ?? [] };
+}
+function movePersonaAppearances() {
+    const owner = getCharacterPromptOwner(), { key, entries } = oldPersonaAppearances();
+    if (!owner || !entries.length) return;
+    const settings = extension_settings[extensionName], list = settings.characterPrompts[owner.avatar] ??= [];
+    const nameOf = item => String(item.name || '').trim().toLocaleLowerCase(), used = new Set(list.map(nameOf));
+    // 같은 이름이 이미 있으면 지우지 않고 꺼 둔 채로 넣는다.
+    for (const item of entries) list.push(nameOf(item) && used.has(nameOf(item)) ? { ...item, enabled: false } : item);
+    const folders = settings.characterFolders?.[key];
+    if (folders?.length) settings.characterFolders[owner.avatar] = [...characterFolders.list(), ...folders];
+    delete settings.characterPrompts[key];
+    delete settings.characterFolders?.[key];
+    persist();
+    renderCharacterPrompts({ force: true });
+    toastr.success(`${entries.length}개를 이 봇의 외형 목록으로 옮겼습니다.`, '오토픽');
 }
 
 function renderCharacterPrompts({ force = false } = {}) {
@@ -1871,14 +2367,16 @@ function renderCharacterPrompts({ force = false } = {}) {
 
     $list.empty();
 
-    $('#export_char_prompts_btn, #import_char_prompts_btn').prop('disabled', !character);
+    const leftover = oldPersonaAppearances().entries.length;
+    $('#autopic_old_persona').prop('hidden', !character || !leftover).find('span').text(`예전 ‘내 페르소나’ 칸에 저장한 외형 ${leftover}개가 남아 있습니다.`);
+    $('#export_char_prompts_btn, #import_char_prompts_btn, #autopic_tag_character, #autopic_appearance_image, #add_char_folder_btn').prop('disabled', !character);
     if (!character) {
-        $list.append('<div style="text-align:center; color:var(--ap-text-vague); font-size:0.8rem; padding: 20px;">캐릭터를 먼저 선택하거나 채팅을 시작해주세요.</div>');
-        $('#add_char_prompt_btn').addClass('gen-btn-disabled').prop('disabled', true);
+        $list.append(`<p class="ap-empty">캐릭터와 대화를 시작하면 등록할 수 있습니다.</p>`);
+        $('#add_char_prompt_btn').prop('disabled', true);
         return;
     }
     
-    $('#add_char_prompt_btn').removeClass('gen-btn-disabled').prop('disabled', false);
+    $('#add_char_prompt_btn').prop('disabled', false);
 
     const avatarFile = character.avatar;
     
@@ -1888,47 +2386,62 @@ function renderCharacterPrompts({ force = false } = {}) {
     
     const charData = extension_settings[extensionName].characterPrompts[avatarFile] || [];
 
+    const folders = characterFolders.list();
+    const folderOptions = folders.map(folder => `<option value="${escapeHtmlAttribute(folder.id)}">${escapeHtmlAttribute(folder.name)}</option>`).join('');
+
     if (charData.length === 0) {
-        $list.append('<div style="text-align:center; color:var(--ap-text-vague); font-size:0.8rem; padding: 10px;">등록된 캐릭터 프롬프트가 없습니다.</div>');
+        $list.append('<p class="ap-empty">아직 등록한 외형이 없습니다. AI로 뽑거나 ‘추가’를 눌러 직접 적어 주세요.</p>');
     }
 
-    charData.forEach((item, index) => {
-        const slotNum = index + 1;
-        const isEnabled = item.enabled !== false; 
-        
+    const cells = charData.map((item, index) => {
+        const field = (label, className, key, rows, placeholder) => `
+            <label class="ap-field">${label}<textarea class="ap-input ${className}" data-index="${index}" rows="${rows}" placeholder="${placeholder}">${escapeHtmlAttribute(item[key] || '')}</textarea></label>`;
         const html = `
-            <div class="char-prompt-item" style="background: var(--ap-bg-item); padding: 12px; border-radius: 8px; border: 1px solid var(--ap-border); position: relative;">
-                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
-                    <label class="gen-checkbox-label" style="margin:0; cursor:pointer; display:flex; align-items:center; gap:8px;">
-                        <input type="checkbox" class="char-enabled-checkbox" data-index="${index}" ${isEnabled ? 'checked' : ''}>
-                        <span style="font-weight:bold; font-size:0.8rem; color:var(--ap-accent);">#${slotNum} - {autopic_char${slotNum}} - ${escapeHtmlAttribute(item.name || 'unnamed')}</span>
-                    </label>
-                    <button class="remove-char-prompt-btn gen-btn gen-btn-red" data-index="${index}" style="padding:2px 8px; font-size:0.7rem;">삭제</button>
+            <div class="char-prompt-item">
+                <div class="ap-char-head">
+                    <input class="ap-input char-name-input" data-index="${index}" value="${escapeHtmlAttribute(item.name || '')}" placeholder="이름 (AI가 부를 이름)" aria-label="캐릭터 ${index + 1} 이름">
+                    <label class="ap-toggle-box"><input type="checkbox" class="char-enabled-checkbox ap-toggle" role="switch" data-index="${index}" title="그림에 사용" aria-label="캐릭터 ${index + 1} 사용" ${item.enabled !== false ? 'checked' : ''}><span class="ap-switch" aria-hidden="true"></span></label>
+                    <button type="button" class="remove-char-prompt-btn ap-icon-button ap-danger" data-index="${index}" title="삭제" aria-label="캐릭터 ${index + 1} 삭제"><i class="fa-solid fa-trash-can" aria-hidden="true"></i></button>
                 </div>
-                <div style="display:flex; flex-direction:column; gap:8px;">
-                    <input class="gen-custom-input char-name-input" data-index="${index}" value="${escapeHtmlAttribute(item.name || '')}" placeholder="Reference name for &lt;apchar ref=&quot;name&quot;&gt;">
-                    <textarea class="gen-custom-input char-prompt-input" data-index="${index}" rows="2" placeholder="캐릭터 외형 프롬프트 (AI는 못 봄)" style="resize: vertical;">${escapeHtmlAttribute(item.prompt || '')}</textarea>
-                    <textarea class="gen-custom-input char-clothing-input" data-index="${index}" rows="1" placeholder="의상·착용 장신구만 — 뿔·머리색·신체 특징 제외 (AI가 읽음)" style="resize: vertical;">${escapeHtmlAttribute(item.clothing || '')}</textarea>
-                    <textarea class="gen-custom-input char-uc-input" data-index="${index}" rows="1" placeholder="캐릭터 UC (선택사항)" style="resize: vertical;">${escapeHtmlAttribute(item.uc || '')}</textarea>
+                <div class="ap-stack">
+                    ${folders.length ? `<label class="ap-row">폴더<select class="ap-input char-folder-select" data-index="${index}"><option value="">폴더 없음</option>${folderOptions}</select></label>` : ''}
+                    ${field('외형 태그', 'char-prompt-input', 'prompt', 3, '머리·눈·체형 등 항상 붙는 태그')}
+                    ${field('기본 의상', 'char-clothing-input', 'clothing', 1, '옷과 장신구만 적기')}
+                    ${field('제외할 태그 (UC)', 'char-uc-input', 'uc', 1, '선택 사항')}
                     <div class="ap-character-position" hidden>
-                        <span>직접 생성 위치 <small>0–1</small></span>
                         <div class="ap-coordinate-fields">
-                            <label>X <input class="gen-custom-input char-center-input" type="number" min="0" max="1" step="0.01" data-index="${index}" data-axis="x" value="${Number.isFinite(item.center?.x) ? item.center.x : ''}" placeholder="자동 배치"></label>
-                            <label>Y <input class="gen-custom-input char-center-input" type="number" min="0" max="1" step="0.01" data-index="${index}" data-axis="y" value="${Number.isFinite(item.center?.y) ? item.center.y : ''}" placeholder="자동 배치"></label>
+                            <label class="ap-field">가로 위치 (0–1)<input class="ap-input char-center-input" type="number" min="0" max="1" step="0.01" data-index="${index}" data-axis="x" value="${Number.isFinite(item.center?.x) ? item.center.x : ''}" placeholder="자동"></label>
+                            <label class="ap-field">세로 위치 (0–1)<input class="ap-input char-center-input" type="number" min="0" max="1" step="0.01" data-index="${index}" data-axis="y" value="${Number.isFinite(item.center?.y) ? item.center.y : ''}" placeholder="자동"></label>
                         </div>
                     </div>
                 </div>
             </div>
         `;
-        $list.append(html);
+        const cell = $(html);
+        cell.find('.char-folder-select').val(folders.some(folder => folder.id === item.folder) ? item.folder : '');
+        return { folder: item.folder, cell };
     });
+    for (const { folder, items } of groupByFolder(cells, folders)) {
+        const target = folder ? folderBox({ folder, count: items.length, folders: characterFolders }) : null;
+        if (target) {
+            $list.append(target.box);
+            if (!items.length) target.body.append(emptyFolder(folder, characterFolders, '캐릭터 고르기'));
+        } else if (folders.length && items.length) $list.append(el('div', 'ap-mini-title', '폴더 없음'));
+        $(target?.body ?? $list).append(items.map(item => item.cell));
+    }
 
     syncCharacterPositionVisibility(getNaiParams());
+
+    $('.char-folder-select').on('change', function () {
+        moveToFolder(charData[Number(this.dataset.index)], this.value);
+        persist();
+        renderCharacterPrompts({ force: true });
+    });
 
     $('.char-name-input').off('input').on('input', function() {
         const idx = $(this).data('index');
         charData[idx].name = $(this).val();
-        saveSettingsDebounced();
+        persist();
     });
 
     $('.char-center-input').off('change').on('change', function() {
@@ -1936,65 +2449,59 @@ function renderCharacterPrompts({ force = false } = {}) {
         item.center ??= {};
         if (this.value === '') delete item.center[this.dataset.axis];
         else item.center[this.dataset.axis] = Number(this.value);
-        saveSettingsDebounced();
+        persist();
     });
 
     $('.char-prompt-input').off('input').on('input', function() {
         const idx = $(this).data('index');
         charData[idx].prompt = $(this).val();
-        saveSettingsDebounced();
+        persist();
     });
 
     $('.char-clothing-input').off('input').on('input', function() {
         const idx = $(this).data('index');
         charData[idx].clothing = $(this).val();
-        saveSettingsDebounced();
+        persist();
     });
 
     $('.char-uc-input').off('input').on('input', function() {
         const idx = $(this).data('index');
         charData[idx].uc = $(this).val();
-        saveSettingsDebounced();
+        persist();
     });
 
     $('.char-enabled-checkbox').off('change').on('change', function() {
         const idx = $(this).data('index');
         charData[idx].enabled = $(this).prop('checked');
         syncCharacterPositionVisibility(getNaiParams());
-        saveSettingsDebounced();
+        persist();
     });
 
-    $('.remove-char-prompt-btn').off('click').on('click', function() {
-        const idx = $(this).data('index');
+    $('.remove-char-prompt-btn').off('click').on('click', async function() {
+        const item = charData[$(this).data('index')];
+        const filled = ['name', 'prompt', 'clothing', 'uc'].some(key => String(item?.[key] || '').trim());
+        if (filled && !await showPopup(popupText(`‘${item.name || '이름 없음'}’의 외형 정보를 삭제할까요?`), POPUP_TYPE.CONFIRM, '', { okButton: '삭제', cancelButton: '취소' })) return;
+        const idx = charData.indexOf(item);
+        if (idx < 0) return;
         charData.splice(idx, 1);
-        saveSettingsDebounced();
-        renderCharacterPrompts();
+        persist();
+        renderCharacterPrompts({ force: true });
     });
 }
 
 $(document).off('click', '#add_char_prompt_btn').on('click', '#add_char_prompt_btn', function() {
-    const context = getContext();
-    const charId = context.characterId ?? (characters.findIndex(c => c.avatar === context.character?.avatar));
-    
-    if (charId === undefined || charId === -1 || !characters[charId]) {
-        toastr.info("캐릭터를 선택해야 합니다.");
-        return;
-    }
-
-    const avatarFile = characters[charId].avatar;
-    if (!extension_settings[extensionName].characterPrompts[avatarFile]) {
-        extension_settings[extensionName].characterPrompts[avatarFile] = [];
-    }
-
-    extension_settings[extensionName].characterPrompts[avatarFile].push({ name: '', prompt: '', clothing: '', enabled: true });
-    saveSettingsDebounced();
-    renderCharacterPrompts();
+    const owner = getCharacterPromptOwner();
+    if (!owner) return;
+    const entries = (extension_settings[extensionName].characterPrompts ??= {})[owner.avatar] ??= [];
+    entries.push({ name: '', prompt: '', clothing: '', enabled: true });
+    persist();
+    renderCharacterPrompts({ force: true });
 });
 
 function onSaveCharLink() {
     const context = getContext();
     const charId = context.characterId;
-    if (!charId || !characters[charId]) return;
+    if (!characters[charId]) return;
 
     const presetName = $('#prompt_preset_select').val();
     if (!presetName) {
@@ -2003,35 +2510,33 @@ function onSaveCharLink() {
     }
 
     const avatarFile = characters[charId].avatar;
-    const presetContent = extension_settings[extensionName].promptPresets[presetName];
-    
-    extension_settings[extensionName].linkedPresets[avatarFile] = presetName;
-    
-    extension_settings[extensionName].promptInjection.prompt = presetContent;
-    
-    $('#prompt_injection_text').val(presetContent);
-    updatePresetSelect(); 
-    
-    saveSettingsDebounced();
+    const settings = extension_settings[extensionName], before = commonBeforePick;
+    settings.linkedPresets[avatarFile] = presetName;
+    // 연결하려고 고른 템플릿이 다른 봇의 지시문까지 바꾸지 않게 한다.
+    if (before) {
+        settings.promptInjection.prompt = before.prompt;
+        settings.activePromptPreset = before.preset;
+    }
+    commonBeforePick = null;
+    persist();
     renderCharacterLinkUI();
     renderAllLinkedPresetsList(); 
-    toastr.success(`${characters[charId].name} 캐릭터에게 '${presetName}' 템플릿이 연동되었습니다.`);
+    toastr.success('이 캐릭터에 템플릿을 연결했습니다. 다른 캐릭터의 지시문은 그대로입니다.');
 }
 
 function onRemoveCharLink() {
     const context = getContext();
     const charId = context.characterId;
-    if (!charId || !characters[charId]) return;
+    if (!characters[charId]) return;
 
     const avatarFile = characters[charId].avatar;
     
     if (extension_settings[extensionName].linkedPresets[avatarFile]) {
         delete extension_settings[extensionName].linkedPresets[avatarFile];
-        saveSettingsDebounced();
+        persist();
         renderCharacterLinkUI();
-        updatePresetSelect();
         renderAllLinkedPresetsList(); 
-        toastr.info("캐릭터 연동이 해제되었습니다. 이제 현재 설정된 프롬프트가 전역으로 유지됩니다.");
+        toastr.info('연결을 해제했습니다. 이제 공통 지시문을 씁니다.');
     }
 }
 
@@ -2041,7 +2546,7 @@ function renderAllLinkedPresetsList() {
 
     const linked = extension_settings[extensionName].linkedPresets;
     if (!linked || Object.keys(linked).length === 0) {
-        $container.append('<div style="padding: 15px; text-align: center; font-size: 0.85rem; color: var(--ap-text-vague);">연동된 캐릭터가 없습니다.</div>');
+        $container.append('<p class="ap-empty">연결된 캐릭터가 없습니다.</p>');
         return;
     }
 
@@ -2054,18 +2559,14 @@ function renderAllLinkedPresetsList() {
         
         const $item = $(`
             <div class="gen-linked-item">
-                <div style="flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px;">
-                    <span style="font-weight: bold; font-size: 0.85rem; color: var(--ap-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${charName}</span>
-                    <span style="color: var(--ap-accent); font-size: 0.75rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${presetName}</span>
-                </div>
-                <button class="gen-btn gen-btn-red gen-delete-link-btn" data-avatar="${avatarFile}" style="padding: 5px 10px; font-size: 0.75rem; flex-shrink: 0;">삭제</button>
+                <span><strong>${escapeHtmlAttribute(charName)}</strong><small>${escapeHtmlAttribute(presetName)}</small></span>
+                <button type="button" class="ap-button gen-delete-link-btn">해제</button>
             </div>
         `);
 
         $item.find('.gen-delete-link-btn').on('click', function() {
-            const avatar = $(this).data('avatar');
-            delete extension_settings[extensionName].linkedPresets[avatar];
-            saveSettingsDebounced();
+            delete extension_settings[extensionName].linkedPresets[avatarFile];
+            persist();
             renderAllLinkedPresetsList();
             renderCharacterLinkUI();
         });
@@ -2073,6 +2574,24 @@ function renderAllLinkedPresetsList() {
         $container.append($item);
     });
 }
+/** ST에서 캐릭터 이름을 바꾸면 파일 이름도 바뀐다. 그 이름으로 저장한 것을 새 이름으로 옮긴다. */
+eventSource.on(event_types.CHARACTER_RENAMED, (oldAvatar, newAvatar) => {
+    const settings = extension_settings[extensionName];
+    if (!settings || !newAvatar || oldAvatar === newAvatar) return;
+    let moved = false;
+    for (const field of ['characterPrompts', 'characterFolders', 'linkedPresets']) {
+        const table = settings[field];
+        if (!table || !Object.hasOwn(table, oldAvatar)) continue;
+        const value = table[oldAvatar], left = table[newAvatar];
+        delete table[oldAvatar];
+        moved = true;
+        // 새 이름으로 예전에 저장해 둔 것이 남아 있으면 덮어쓰지 않는다. 겹친 외형은 꺼 둔 채로 뒤에 붙인다.
+        if (!Array.isArray(value) || !left?.length) table[newAvatar] = value;
+        else if (value.length) table[newAvatar] = [...value, ...(field === 'characterPrompts' ? left.map(item => ({ ...item, enabled: false })) : left)];
+    }
+    if (moved) persist();
+});
+
 function renderStorageManagementList() {
     const $container = $('#gen-storage-mgmt-list-container');
     $container.empty();
@@ -2080,20 +2599,20 @@ function renderStorageManagementList() {
     const charPrompts = extension_settings[extensionName].characterPrompts || {};
     const linkedPresets = extension_settings[extensionName].linkedPresets || {};
 
-    const allSavedAvatars = new Set([...Object.keys(charPrompts), ...Object.keys(linkedPresets)]);
+    const allSavedAvatars = new Set([...Object.keys(charPrompts).filter(key => charPrompts[key]?.length), ...Object.keys(linkedPresets).filter(key => linkedPresets[key] != null)]);
 
     if (allSavedAvatars.size === 0) {
-        $container.append('<div style="padding: 15px; text-align: center; font-size: 0.85rem; color: var(--ap-text-vague);">저장된 데이터가 없습니다.</div>');
+        $container.append('<p class="ap-empty">저장된 데이터가 없습니다.</p>');
         return;
     }
 
     const avatarToName = {};
     characters.forEach(c => avatarToName[c.avatar] = c.name);
+    for (const [avatar, name] of Object.entries(power_user.personas || {})) avatarToName[PERSONA_KEY + avatar] = `${name} (내 페르소나)`;
 
 	allSavedAvatars.forEach(avatarFile => {
         const charName = avatarToName[avatarFile];
-        const isDeleted = !charName;
-        const displayName = charName || `(삭제됨) ${avatarFile}`;
+        const displayName = charName || (avatarFile.startsWith(PERSONA_KEY) ? `(지운 페르소나) ${avatarFile.slice(PERSONA_KEY.length)}` : `(지운 캐릭터) ${avatarFile}`);
         
         const hasPrompt = charPrompts[avatarFile] && charPrompts[avatarFile].length > 0;
         const hasLink = linkedPresets[avatarFile] !== undefined && linkedPresets[avatarFile] !== null;
@@ -2103,35 +2622,27 @@ function renderStorageManagementList() {
         }
 
         const $item = $(`
-            <div class="gen-linked-item" style="border-bottom: 1px solid var(--ap-border); padding: 10px 15px;">
-                <div style="flex: 1; min-width: 0;">
-                    <div style="font-weight: bold; font-size: 0.85rem; color: ${isDeleted ? '#eb4d4b' : 'var(--ap-text)'}; text-overflow: ellipsis; overflow: hidden; white-space: nowrap;">
-                        ${displayName}
-                    </div>
-                    <div style="font-size: 0.75rem; color: var(--ap-text-vague);">
-                        ${hasPrompt ? '외형 있음 ' : ''}${hasLink ? '연동 있음' : ''}
-                    </div>
-                </div>
-                <button class="gen-btn gen-btn-red gen-delete-storage-btn" data-avatar="${avatarFile}" style="padding: 4px 8px; font-size: 0.7rem; flex-shrink: 0;">
-                    <i class="fa-solid fa-eraser"></i> 데이터 삭제
-                </button>
+            <div class="gen-linked-item">
+                <span><strong>${escapeHtmlAttribute(displayName)}</strong><small>${[hasPrompt && '외형', hasLink && '전용 지시문'].filter(Boolean).join(', ')}</small></span>
+                <button type="button" class="ap-button ap-danger gen-delete-storage-btn">삭제</button>
             </div>
         `);
 
         $item.find('.gen-delete-storage-btn').on('click', async function() {
-            const avatar = $(this).data('avatar');
-            const confirm = await callGenericPopup(
-                `'${displayName}' 캐릭터의 모든 저장된 데이터(외형 프롬프트 및 연동 설정)를 삭제하시겠습니까?`,
-                POPUP_TYPE.CONFIRM
+            const avatar = avatarFile;
+            const confirm = await showPopup(
+                popupText(`‘${displayName}’의 외형 정보와 지시문 연결을 모두 삭제할까요?`),
+                POPUP_TYPE.CONFIRM, '', { okButton: '삭제', cancelButton: '취소' },
             );
             if (confirm) {
                 delete extension_settings[extensionName].characterPrompts[avatar];
                 delete extension_settings[extensionName].linkedPresets[avatar];
-                saveSettingsDebounced();
+                delete extension_settings[extensionName].characterFolders?.[avatar];
+                persist();
                 renderStorageManagementList();
                 renderCharacterLinkUI(); 
                 renderCharacterPrompts(); 
-                toastr.success(`${displayName} 데이터 삭제 완료`);
+                toastr.success('저장된 데이터를 삭제했습니다.');
             }
         });
 
@@ -2148,7 +2659,7 @@ function updatePresetSelect(forceSelectedName = null) {
     const currentlySelected = select.val();
     
     select.empty();
-    select.append('<option value="">-- 템플릿 선택 --</option>');
+    select.append('<option value="">직접 입력한 내용</option>');
 
     let matchedKey = null;
     Object.keys(presets).sort().forEach(key => {
@@ -2158,84 +2669,48 @@ function updatePresetSelect(forceSelectedName = null) {
         if (presets[key] === currentPrompt) matchedKey = key;
     });
 
-    if (forceSelectedName && presets[forceSelectedName] !== undefined) {
-        select.val(forceSelectedName);
-    } 
-    else if (matchedKey) {
-        select.val(matchedKey);
-    } 
-
-    else if (currentlySelected && presets[currentlySelected] !== undefined) {
-        select.val(currentlySelected);
-    }
-    else {
-        select.val("");
-    }
+    // 내용이 같은 템플릿이 여러 개일 수 있으므로, 마지막으로 고른 이름을 먼저 믿는다.
+    const remembered = extension_settings[extensionName].activePromptPreset;
+    const candidates = [
+        presets[forceSelectedName] !== undefined && forceSelectedName,
+        presets[remembered] !== undefined && presets[remembered] === currentPrompt && remembered,
+        matchedKey,
+        presets[remembered] !== undefined && remembered,
+        presets[currentlySelected] !== undefined && currentlySelected,
+    ];
+    select.val(candidates.find(Boolean) || '');
+    renderPromptStatus();
 }
 
-function renderManualProfileSelect() {
-    const $select = $('#autopic_manual_profile');
-    if (!$select.length) return;
-
-    const manual = getManualParams();
-    const current = manual.profileId || '';
-    const context = getContext();
-    const manager = context?.extensionSettings?.connectionManager;
-    const profiles = Array.isArray(manager?.profiles) ? manager.profiles : [];
-
-    $select.empty();
-    $select.append('<option value="">현재 사용 중인 연결 · ST 설정 사용</option>');
-
-    for (const profile of profiles.slice().sort((a, b) => String(a.name).localeCompare(String(b.name)))) {
-        const value = escapeHtmlAttribute(profile.id || '');
-        const label = escapeHtmlAttribute(profile.name || profile.id || 'Unnamed profile');
-        $select.append(`<option value="${value}">${label}</option>`);
-    }
-
-    if (current && profiles.some(profile => profile.id === current)) {
-        $select.val(current);
-    } else {
-        $select.val('');
-    }
+/** 고를 수 있는 연결 프로필 [id, 이름]. 첫 칸은 지금 ST 연결을 그대로 쓰는 것이다. */
+function connectionProfiles() {
+    const profiles = getContext()?.extensionSettings?.connectionManager?.profiles;
+    return [['', '현재 사용 중인 연결 · ST 설정 사용'], ...(Array.isArray(profiles) ? profiles : []).filter(profile => profile?.id)
+        .map(profile => [profile.id, String(profile.name || profile.id)]).sort((a, b) => a[1].localeCompare(b[1]))];
 }
 
-function localizeSettingsLabels() {
-    const legacyCodeStyle = 'background:var(--ap-bg-item); color:var(--ap-text); border:1px solid var(--ap-border); padding: 1px 5px; border-radius: 3px;';
-
-    $('#prompt_injection_regex')
-        .attr('placeholder', '예: /<pic[^>]*\\sprompt=([^>]*?)>/g')
-        .prev('p')
-        .html(`구버전 <code style="${legacyCodeStyle}">&lt;pic prompt="..."&gt;</code> 방식 전용입니다. <code style="${legacyCodeStyle}">&lt;autopic&gt;</code> 사용 시 무시됩니다.`);
-
-    $('#autopic_settings_container .gen-section-title').each(function () {
-        if ($(this).text().trim() === 'Manual Image Generation') {
-            $(this).text('수동 이미지 생성');
-        }
-    });
+/** 지운 프로필이 저장돼 있으면 화면에 보이는 대로 현재 연결을 쓴다. */
+function liveProfileId(id) {
+    return id && connectionProfiles().some(([value]) => value === id) ? id : '';
 }
 
-function buildAvailableCharacterRefsPrompt(charData) {
-    const refs = Array.isArray(charData)
-        ? charData
-            .map((item, index) => ({
-                name: String(item?.name ?? '').trim(),
-                prompt: String(item?.prompt ?? '').trim(),
-                clothing: String(item?.clothing ?? '').trim(),
-                enabled: item?.enabled !== false,
-                slot: index + 1,
-            }))
-            .filter(item => item.enabled && item.name && item.prompt)
-        : [];
+function renderProfileSelect(selector, current = '') {
+    const select = $(selector)[0];
+    if (!select) return;
+    select.replaceChildren(...connectionProfiles().map(([id, name]) => new Option(name, id)));
+    select.value = liveProfileId(current);
+}
+
+// AI가 대화 속 사용자를 이 이름으로 불러 쓰도록 알려 준다.
+function buildAvailableCharacterRefsPrompt() {
+    const refs = getCurrentAutopicCharacterPromptsForNai().filter(item => item.name);
 
     if (refs.length === 0) {
         return '';
     }
 
     const lines = refs.map(item => {
-        if (item.clothing) {
-            return `- ${item.name} | <apchar_outfit>${item.clothing}</apchar_outfit>`;
-        }
-        return `- ${item.name}`;
+        return `- ${item.name}${item.clothing ? ` | <apchar_outfit>${item.clothing}</apchar_outfit>` : ''}`;
     });
 
     return `\n\n<autopic_registered_characters>\nThese are the only valid ref names for <apchar ref=\"...\">. Use a ref only when the exact name is listed before the '|' symbol.\n${lines.join('\n')}\n</autopic_registered_characters>`;
@@ -2255,7 +2730,6 @@ function getFinalPrompt() {
         }
 
         const charData = extension_settings[extensionName].characterPrompts[avatarFile] || [];
-        finalPrompt += buildAvailableCharacterRefsPrompt(charData);
 
         const charCount = Math.max(charData.length, 1);
         for (let i = 1; i <= charCount; i++) {
@@ -2275,7 +2749,8 @@ function getFinalPrompt() {
         }
     }
 
-    return finalPrompt + getOutfitPrompt();
+    const persona = getCurrentAutopicCharacterPromptsForNai().find(item => item.name === getContext().name1)?.prompt ?? '';
+    return finalPrompt.split('{autopic_user}').join(persona) + buildAvailableCharacterRefsPrompt() + getOutfitPrompt();
 }
 
 eventSource.on(
@@ -2283,7 +2758,7 @@ eventSource.on(
     async function (eventData) {
         try {
             // Raw manual requests already carry their own template and selected context.
-            if (eventData.chat?.some(item => typeof item.content === 'string' && item.content.includes('<autopic_manual_task>'))) return;
+            if (eventData.chat?.some(item => typeof item.content === 'string' && (item.content.includes('<autopic_manual_task>') || item.content.includes(CHARACTER_TASK_TAG)))) return;
             if (!extension_settings[extensionName]?.promptInjection?.enabled || 
                 extension_settings[extensionName].insertType === INSERT_TYPE.DISABLED) {
                 return;
@@ -2309,320 +2784,80 @@ eventSource.on(
  * 초기화 및 메시지 감시 로직
  * ------------------------------------------------------- */
 
-async function onExtensionButtonClick() {
-    const extensionsDrawer = $('#extensions-settings-button .drawer-toggle');
-    if ($('#rm_extensions_block').hasClass('closedDrawer')) extensionsDrawer.trigger('click');
+/** 그림을 메시지에 넣은 뒤 리롤용 제목과 버튼을 맞춘다. */
+function finishImageMessage(mesId) {
+    const context = getContext();
+    const message = context.chat[mesId];
+    if (message && !message.is_user && !message.extra?.title) {
+        const picRegex = /<pic[^>]*\sprompt="([^"]*)"[^>]*?>/i;
+        const picMatch = message.mes.match(picRegex);
+        if (picMatch && picMatch[1]) {
+            if (!message.extra) message.extra = {};
+            message.extra.title = picMatch[1];
+        } else {
+            // img 태그의 title은 내부에 따옴표가 포함될 수 있으므로 DOM 파싱 사용
+            const imgTagMatch = message.mes.match(/<img[^>]+>/i);
+            if (imgTagMatch) {
+                const tempDiv = document.createElement('div');
+                tempDiv.innerHTML = imgTagMatch[0];
+                const imgEl = tempDiv.querySelector('img');
+                const titleVal = getAutopicImagePrompt(message, imgEl);
+                if (titleVal) {
+                    if (!message.extra) message.extra = {};
+                    message.extra.title = titleVal;
+                }
+            }
+        }
+    }
+    refreshAutopicMessageControls(mesId);
+}
 
+function selectSettingsTab(id) {
+    $('#autopic_settings_container .ap-tab').each(function () {
+        const active = this.dataset.tab === id;
+        this.classList.toggle('active', active);
+        this.setAttribute('aria-selected', String(active));
+        this.tabIndex = active ? 0 : -1;
+    });
+    $('#autopic_settings_container .ap-tab-panel').each(function () { this.classList.toggle('active', this.id === id); });
+    if (id === 'tab-gen-templates') renderCharacterLinkUI();
+    if (id === 'tab-gen-character') renderCharacterPrompts();
+    // 펼쳐 둔 목록은 다른 탭에서 바꾼 내용을 다시 읽는다.
+    if ($('#gen-storage-details').prop('open')) renderStorageManagementList();
+    if ($('#gen-linked-details').prop('open')) renderAllLinkedPresetsList();
+}
+
+function openAutopicSettings(tab = 'tab-gen-style') {
+    if ($('#rm_extensions_block').hasClass('closedDrawer')) $('#extensions-settings-button .drawer-toggle').trigger('click');
+    selectSettingsTab(tab);
     setTimeout(() => {
         const container = $('#autopic_settings_container');
-        if (container.length) {
-            $('#rm_extensions_block').animate({
-                scrollTop: container.offset().top - $('#rm_extensions_block').offset().top + $('#rm_extensions_block').scrollTop(),
-            }, 500);
-            const drawerContent = container.find('.inline-drawer-content');
-            const drawerHeader = container.find('.inline-drawer-header');
-            if (drawerContent.is(':hidden') && drawerHeader.length) drawerHeader.trigger('click');
-        }
-    }, 500);
+        if (!container.length) return;
+        // 설정 묶음 자체는 display: contents라 스크롤할 수 없어 제목 줄을 쓴다.
+        const header = container.find('.inline-drawer-header').first();
+        const content = container.find('.inline-drawer-content').first();
+        if (content.is(':hidden')) header.trigger('click');
+        // 펼침이 끝나 높이가 생긴 뒤에야 끝까지 스크롤된다.
+        content.promise().done(() => header[0]?.scrollIntoView({ block: 'start' }));
+    }, 400);
 }
 
 $(function () {
     (async function () {
 
-        const styleId = 'autopic-clean-ui-style';
-        if (!$(`#${styleId}`).length) {
-            $('head').append(`
-            <style id="${styleId}">
-                /* ===============================
-                   1. 중앙 정렬 및 여백 확보 (메시지 스와이프 간섭 방지)
-                ================================ */
-                .mes_media_wrapper {
-                    display: flex !important;
-                    justify-content: center !important;
-                    width: 100% !important;
-                    padding: 0 !important;
-                    /* 갤러리 아래쪽으로 충분한 공간 확보 */
-                    margin: 0 0 40px 0 !important; 
-                    border: none !important;
-                    box-sizing: border-box !important;
-					border-radius: 12px !important;
-                }
-
-                .autopic-media-owner .mes_media_container {
-                    display: flex !important;
-                    justify-content: center !important;
-                    position: relative !important;
-                    width: fit-content !important;
-                    max-width: 100% !important;
-                    margin: 10px auto !important;
-                    padding: 0 !important;
-                    left: 0 !important;
-                    right: 0 !important;
-					overflow: visible !important;
-                }
-
-
-				.autopic-media-owner .mes_media_container img.mes_img,
-				.autopic-media-owner .mes_media_container video {
-					border-radius: 12px !important;
-				}
-				.autopic-media-owner .mes_img_swipes,
-				.autopic-media-owner .mes_img_controls,
-				.autopic-media-owner .mes_video_controls {
-					background: none !important;
-					box-shadow: none !important;
-					opacity: 0 !important;
-					pointer-events: none !important;
-					transition: opacity 0.15s ease-in-out !important;
-				}
-
-				.autopic-media-owner .mes_media_container:hover .mes_img_controls,
-				.autopic-media-owner .mes_media_container:hover .mes_img_swipes,
-				.autopic-media-owner .mes_media_container.ui-active .mes_img_controls,
-				.autopic-media-owner .mes_media_container.ui-active .mes_img_swipes {
-					opacity: 0.9 !important;
-					pointer-events: auto !important;
-				}
-
-				/* ===============================
-				   2. 우측 상단 버튼 (아이콘)
-				================================ */
-                .autopic-media-owner .mes_img_controls {
-                    display: flex !important;
-                    flex-direction: row !important;
-                    justify-content: flex-end !important;
-                    gap: 6px !important;
-                    top: -5px !important;
-                    right: 10px !important;
-                    left: auto !important;
-                    width: auto !important;
-                    height: auto !important;
-                }
-
-				.autopic-media-owner .mes_img_controls .right_menu_button {
-					background: none !important;
-					width: 28px !important;
-					height: 28px !important;
-					display: flex !important;
-					align-items: center !important;
-					justify-content: center !important;
-					color: rgba(255,255,255,0.95) !important;
-					font-size: 15px !important;
-					text-shadow: 0 1px 2px rgba(0,0,0,0.6) !important;
-				}
-
-				/* ===============================
-				   3. 하단 중앙 스와이프 (텍스트 중심)
-				================================ */
-				.autopic-media-owner .mes_img_swipes {
-					bottom: 4px !important;
-					left: 50% !important;
-					transform: translateX(-50%) !important;
-					display: flex !important;
-					align-items: center !important;
-					gap: 10px !important;
-				}
-
-				.autopic-media-owner .mes_img_swipe_left,
-				.autopic-media-owner .mes_img_swipe_right {
-					background: none !important;
-					color: rgba(255,255,255,0.97) !important;
-					font-size: 18px !important;
-					text-shadow: 0 1px 2px rgba(0,0,0,0.6) !important;
-				}
-
-				.autopic-media-owner .mes_img_swipe_counter {
-					background: none !important;
-					color: rgba(255,255,255,0.85) !important;
-					font-size: 0.85rem !important;
-					font-weight: 500 !important;
-					min-width: auto !important;
-					text-shadow: 0 1px 2px rgba(0,0,0,0.6) !important;
-				}
-
-                .autopic-media-owner .mes_img_swipe_left, .mes_img_swipe_right {
-                    min-width: 40px !important;
-                    min-height: 40px !important;
-                    display: flex !important;
-                    align-items: center !important;
-                    justify-content: center !important;
-                    cursor: pointer !important;
-                    pointer-events: auto !important;
-                    z-index: 1001 !important;
-                }
-
-                @media (max-width: 1000px) {
-                    .mes_media_wrapper {
-                        margin-bottom: 45px !important;
-                    }
-
-                    .autopic-media-owner .mes_img_swipes {
-                        opacity: 0 !important;   
-                        pointer-events: none !important;
-                        z-index: 1000 !important;
-                        background: none !important;  
-                        border-radius: 0 !important; 
-                        padding: 0 !important;        
-                        transition: opacity 0.15s ease-in-out !important;
-                    }
-
-                    .autopic-media-owner .mes_media_container.ui-active .mes_img_swipes,
-                    .autopic-media-owner .mes_media_container.ui-active .mes_img_controls {
-                        opacity: 1 !important;
-                        pointer-events: auto !important;
-                    }
-
-                    .autopic-media-owner .mes_img_swipe_left, .mes_img_swipe_right {
-                        opacity: 0.2 !important;
-                        transition: opacity 0.2s !important;
-                    }
-
-                    .autopic-media-owner .mes_media_container.ui-active .mes_img_swipe_left,
-                    .autopic-media-owner .mes_media_container.ui-active .mes_img_swipe_right {
-                        opacity: 1 !important;
-                    }
-                }
-                }
-
-				.autopic-media-owner .mes_media_container::after {
-					display: none !important;
-				}
-				/* ===============================
-				   5. 태그 치환 모드 이미지 스타일 (Autopic 전용 클래스 적용)
-				================================ */
-				.mes_text img[data-autopic-id],
-				.autopic-tag-img-wrapper img,
-				.mes_text img[title*="Character"],
-				.mes_text img[title*="indoors"] {
-					border-radius: 12px !important;
-					margin: 10px auto !important;
-					display: block !important;
-					max-width: 100% !important;
-					height: auto !important;
-					box-shadow: 0 4px 15px rgba(0,0,0,0.3) !important;
-					border: 1px solid var(--ap-border, #333336) !important;
-					transition: transform 0.25s cubic-bezier(0.4, 0, 0.2, 1), box-shadow 0.25s ease !important;
-					cursor: pointer;
-					position: relative;
-					z-index: 1;
-				}
-
-				/* 2. Hover 상태: 마우스를 올렸을 때 살짝 확대 및 그림자 강조 */
-				.mes_text img[data-autopic-id]:hover,
-				.autopic-tag-img-wrapper img:hover,
-				.mes_text img[title*="Character"]:hover,
-				.mes_text img[title*="indoors"]:hover {
-					transform: scale(1.01) !important; 
-					box-shadow: 0 8px 25px rgba(0,0,0,0.5) !important;
-					z-index: 5 !important; 
-				}
-
-				.autopic-tag-img-wrapper {
-					position: relative;
-					display: block;
-					max-width: fit-content;
-					margin: 12px auto !important;
-					overflow: visible !important; 
-				}
-
-				.autopic-tag-controls {
-					position: absolute;
-					top: 10px;
-					right: 12px;
-					display: flex;
-					gap: 6px;
-					opacity: 0;
-					transition: opacity 0.2s ease;
-					z-index: 10;
-					pointer-events: none;
-				}
-
-				.autopic-tag-img-wrapper:hover .autopic-tag-controls,
-				.autopic-tag-img-wrapper.ui-active .autopic-tag-controls {
-					opacity: 1;
-					pointer-events: auto;
-				}
-
-				.autopic-control-btn {
-					background: rgba(0, 0, 0, 0.5) !important;
-					backdrop-filter: blur(4px);
-					border-radius: 8px !important;
-					width: 34px !important;
-					height: 34px !important;
-					display: flex !important;
-					align-items: center !important;
-					justify-content: center !important;
-					color: white !important;
-					font-size: 16px !important;
-					text-shadow: 0 1px 3px rgba(0,0,0,0.8) !important;
-					cursor: pointer;
-					border: 1px solid rgba(255,255,255,0.2) !important;
-					padding: 0 !important;
-				}
-
-				.autopic-control-btn:hover {
-					color: var(--ap-accent, #4a90e2) !important;
-					background: rgba(0, 0, 0, 0.8) !important;
-					transform: scale(1.1) !important;
-				}
-
-				@media (max-width: 1000px) {
-					.autopic-tag-controls { opacity: 0 !important; }
-					.autopic-tag-img-wrapper.ui-active .autopic-tag-controls { opacity: 1 !important; }
-				}
-					.autopic-tag-img-wrapper.ui-active .autopic-tag-controls {
-						opacity: 1 !important;
-						pointer-events: auto !important;
-					}
-				}
-            </style>
-        `);
-        }
-
         const settingsHtml = await $.get(`${extensionFolderPath}/settings.html`);
-
-        $('#extensionsMenu').append(`<div id="autopic_menu_item" class="list-group-item flex-container flexGap5">
-            <div class="fa-solid fa-robot"></div>
-            <span data-i18n="AutoPic">AutoPic</span>
-        </div>`);
-		renderCharacterPrompts();
-
-        $('#autopic_menu_item').off('click').on('click', onExtensionButtonClick);
 
         await loadSettings();
         await addToWandMenu();
         await createSettings(settingsHtml);
         initializeSlotSettings();
+        quickPanel.mount();
+        watchSelects();
+        // ST 이미지 생성 확장에서 스타일을 바꿔도 표시를 맞춘다.
+        $(document).on('change', '#sd_style, #sd_prompt_prefix, #sd_negative_prompt', scheduleUiSync);
         scheduleBuiltInPromptPresetUpdateOffer();
 
         $('#extensions-settings-button').on('click', () => setTimeout(updateUI, 200));
-
-		eventSource.on(event_types.MESSAGE_RENDERED, (mesId) => {
-            const context = getContext();
-            const message = context.chat[mesId];
-            if (message && !message.is_user && !message.extra?.title) {
-                const picRegex = /<pic[^>]*\sprompt="([^"]*)"[^>]*?>/i;
-                const picMatch = message.mes.match(picRegex);
-                if (picMatch && picMatch[1]) {
-                    if (!message.extra) message.extra = {};
-                    message.extra.title = picMatch[1];
-                } else {
-                    // img 태그의 title은 내부에 따옴표가 포함될 수 있으므로 DOM 파싱 사용
-                    const imgTagMatch = message.mes.match(/<img[^>]+>/i);
-                    if (imgTagMatch) {
-                        const tempDiv = document.createElement('div');
-                        tempDiv.innerHTML = imgTagMatch[0];
-                        const imgEl = tempDiv.querySelector('img');
-                        const titleVal = getAutopicImagePrompt(message, imgEl);
-                        if (titleVal) {
-                            if (!message.extra) message.extra = {};
-                            message.extra.title = titleVal;
-                        }
-                    }
-                }
-            }
-            refreshAutopicMessageControls(mesId);
-        });
 
         eventSource.on(event_types.MESSAGE_UPDATED, (mesId) => {
             cleanMessageImageRecords(getContext().chat?.[mesId]);
@@ -2660,7 +2895,11 @@ $(function () {
             refreshAutopicMessageControls(eventData?.messageId, [120, 400]);
         });
 
+        if (event_types.PERSONA_CHANGED) eventSource.on(event_types.PERSONA_CHANGED, () => renderCharacterPrompts({ force: true }));
+        // ‘이전 메시지 더 보기’로 나온 메시지는 따로 렌더링 알림이 오지 않는다.
+        if (event_types.MORE_MESSAGES_LOADED) eventSource.on(event_types.MORE_MESSAGES_LOADED, initializeAllAutopicMessageControls);
         eventSource.on(event_types.CHAT_CHANGED, () => {
+            commonBeforePick = null;
             renderCharacterLinkUI();
             renderCharacterPrompts();
             initializeAllAutopicMessageControls();
@@ -2687,6 +2926,14 @@ $(function () {
                     $('.mes_media_container.ui-active, .autopic-tag-img-wrapper.ui-active').removeClass('ui-active');
                     $mediaContainer.addClass('ui-active');
                 }
+                return;
+            }
+
+            // PC는 바로, 휴대폰은 버튼을 띄운 뒤 한 번 더 누르면 크게 본다.
+            if (!isButton && target.matches('img')) {
+                e.stopImmediatePropagation();
+                e.preventDefault();
+                openChatImage(target);
                 return;
             }
 
@@ -2761,52 +3008,49 @@ $(function () {
 
     })();
 });
+// 끈 버튼은 숨기지 않고 메뉴에서 뺀다. 이 메뉴를 읽어 가는 다른 확장에도 보이지 않게 하기 위해서다.
+const wandAnchor = document.createComment('AutoPic');
+let wandButtons = [];
+function wandHidden() {
+    const hidden = extension_settings[extensionName].wandHidden;
+    return Array.isArray(hidden) ? hidden : [];
+}
+function placeWandButtons() {
+    for (const node of wandButtons) node.remove();
+    if (wandAnchor.isConnected) wandAnchor.before(...wandButtons.filter(node => !wandHidden().includes(node.id)));
+    updateToggleButtonStyle();
+}
+
 async function addToWandMenu() {
     try {
-        if ($('#st_image_reroll_wand_button').length > 0) return;
+        if (wandButtons.length) return;
         const buttonHtml = await $.get(`${extensionFolderPath}/button.html`);
         const extensionsMenu = $("#extensionsMenu");
-        if (extensionsMenu.length > 0) {
-            extensionsMenu.append(buttonHtml);
-            
-            $("#st_image_reroll_wand_button").off('click').on("click", () => handleLastImageReroll());
-            $("#st_image_toggle_active_button").off('click').on("click", () => toggleExtensionStatus());
-            
-            updateToggleButtonStyle();
-        } else {
-            setTimeout(addToWandMenu, 1000);
-        }
+        if (!extensionsMenu.length) { setTimeout(addToWandMenu, 1000); return; }
+        extensionsMenu.append(buttonHtml);
+        $('#autopic_menu_item').on('click', () => quickPanel.open());
+        $('#autopic_manual_wand_button').on('click', drawLastReply);
+        $('#st_image_reroll_wand_button').on('click', () => handleLastImageReroll());
+        $('#st_image_toggle_active_button').on('click', () => {
+            setGenerationEnabled(extension_settings[extensionName].insertType === INSERT_TYPE.DISABLED);
+            toastr.info(extension_settings[extensionName].insertType === INSERT_TYPE.DISABLED ? '자동 생성을 껐습니다.' : '자동 생성을 켰습니다.', '오토픽');
+        });
+        wandButtons = $('#autopic_menu_item, #autopic_manual_wand_button, #st_image_reroll_wand_button, #st_image_toggle_active_button').get();
+        extensionsMenu.append(wandAnchor);
+        placeWandButtons();
     } catch (e) { console.warn('[Image Auto Gen] Wand button failed:', e); }
 }
 
 function updateToggleButtonStyle() {
     const isActive = extension_settings[extensionName].insertType !== INSERT_TYPE.DISABLED;
-    const $icon = $('#st_image_toggle_icon');
-    const $text = $('#st_image_toggle_text');
-    
-    if ($icon.length) {
-        $icon.css('color', isActive ? '#4a90e2' : '#eb4d4b');
-    }
-    
-    if ($text.length) {
-        $text.removeAttr('data-i18n');
-        $text.text(isActive ? '이미지 생성: 활성' : '이미지 생성: 중단됨');
-    }
+    $('#st_image_toggle_text').text(isActive ? '오토픽 자동 생성 끄기' : '오토픽 자동 생성 켜기');
 }
 
-async function toggleExtensionStatus() {
-    const currentType = extension_settings[extensionName].insertType;
-    if (currentType !== INSERT_TYPE.DISABLED) {
-        extension_settings[extensionName].lastNonDisabledType = currentType;
-        extension_settings[extensionName].insertType = INSERT_TYPE.DISABLED;
-        toastr.info("이미지 자동 생성이 비활성화되었습니다.");
-    } else {
-        extension_settings[extensionName].insertType = extension_settings[extensionName].lastNonDisabledType || INSERT_TYPE.INLINE;
-        toastr.success(`이미지 자동 생성이 활성화되었습니다 (${extension_settings[extensionName].insertType}).`);
-    }
-    saveSettingsDebounced();
-    updateUI();
-    updateToggleButtonStyle();
+/** 글 속 마지막 오토픽 그림. 카드 장식 그림은 빼고, 이름표 없이 저장하던 예전 그림은 포함한다. */
+function lastInlineAutopicImage(text) {
+    const template = document.createElement('template');
+    template.innerHTML = String(text ?? '');
+    return [...template.content.querySelectorAll('img[data-autopic-id], img[title][src*="user/images/"]')].at(-1);
 }
 
 async function handleLastImageReroll() {
@@ -2814,7 +3058,6 @@ async function handleLastImageReroll() {
     const chat = context.chat;
     
     const picRegex = /<pic[^>]*\sprompt="([^"]*)"[^>]*?>/g;
-    const imgRegex = /<img[^>]+>/g;
     const autopicRegex = /<autopic\b[^>]*>[\s\S]*?<\/autopic>/i;
 
     for (let i = chat.length - 1; i >= 0; i--) {
@@ -2828,9 +3071,12 @@ async function handleLastImageReroll() {
         }
 
         const hasPic = message.mes.match(picRegex);
-        const hasImg = message.mes.match(imgRegex);
+        recoverGalleryRecords(message);
+        migrateImageRecords(message);
+        const inlineImage = lastInlineAutopicImage(message.mes);
+        const hasImg = !!inlineImage;
         const hasAutopic = getStructuredRequestsFromText(message.mes).length > 0 || autopicRegex.test(message.mes);
-        const hasExtra = message.extra && (message.extra.image || message.extra.image_swipes);
+        const hasExtra = message.extra && (message.extra.image || message.extra.image_swipes || (message.extra.autopic_images && gallerySources(message).length > 0));
         const textSwipeId = getCurrentTextSwipeId(message);
         const textSwipePayloads = getAutopicTextSwipePayloads(message, textSwipeId);
 
@@ -2848,6 +3094,10 @@ async function handleLastImageReroll() {
             const $message = $(`.mes[mesid="${i}"]`);
             let $visibleImg = $message.find('.mes_img_container:not([style*="display: none"]) img.mes_img');
             if ($visibleImg.length === 0) $visibleImg = $message.find('img.mes_img').first();
+            if ($visibleImg.length === 0 && inlineImage) {
+                handleReroll(i, getAutopicImagePrompt(message, inlineImage), inlineImage.getAttribute('data-autopic-id'), inlineImage.getAttribute('src'));
+                return;
+            }
 
             let prompt = $visibleImg.attr('title') || $visibleImg.attr('alt') || message.extra?.title || "";
             const imageSrc = $visibleImg.attr('src') || '';
@@ -2897,7 +3147,7 @@ function syncNaiSeedUi() {
 async function saveSeedFromImageSrc(src) {
     const nai = getNaiParams();
     if (!nai.useServerPlugin && !isDirect(nai)) {
-        toastr.warning('NovelAI 고급 파라미터의 서버 플러그인 사용을 먼저 켜주세요.', 'AutoPic Seed');
+        toastr.warning('생성값 탭에서 서버 플러그인 기능을 먼저 켜 주세요.', '오토픽');
         return;
     }
 
@@ -2914,7 +3164,7 @@ async function saveSeedFromImageSrc(src) {
         nai.seed = seed;
         nai.seedEnabled = true;
         syncNaiSeedUi();
-        saveSettingsDebounced();
+        persist();
         toastr.success(`Seed ${seed} 등록 완료`, 'AutoPic Seed');
     } catch (error) {
         console.warn('[AutoPic Seed] Failed to save seed from image:', error);
@@ -2997,7 +3247,34 @@ function openCurrentTextSwipeRerollIfAvailable(mesId) {
 const pendingControlFrames = new Map();
 function useImageSlots() {
     const settings = extension_settings[extensionName];
-    return settings?.translationCompatibility === 'slots' && settings.insertType === INSERT_TYPE.REPLACE;
+    return settings?.translationCompatibility === 'slots' && currentInsertType(settings) === INSERT_TYPE.REPLACE;
+}
+
+/** 자동 생성이 꺼져 있을 때 알림을 눌러 그리면 마지막에 쓰던 자리에 넣는다. */
+function currentInsertType(settings) {
+    return settings.insertType === INSERT_TYPE.DISABLED ? settings.lastNonDisabledType || INSERT_TYPE.INLINE : settings.insertType;
+}
+
+const TRANSLATION_FIELDS = ['display_text', 'original_translation_backup', 'original_text_for_translation'];
+/** 원문에서 그림 자리만 바뀐 것을 번역문에도 옮긴다. */
+function syncTranslation(message, oldText, change) {
+    for (const field of TRANSLATION_FIELDS) {
+        const text = message.extra?.[field];
+        if (typeof text === 'string') message.extra[field] = text === oldText ? message.mes : change(text);
+    }
+}
+
+/** 그림이 바뀐 것을 다른 확장에 알린다. 번역기는 글이 수정된 줄 알고 번역문을 지우기도 하므로 되돌려 놓는다. */
+async function announceImageChange(index, message, keepTranslation = true) {
+    const { chat } = getContext(), text = message.mes, saved = {};
+    for (const field of TRANSLATION_FIELDS) if (typeof message.extra?.[field] === 'string') saved[field] = message.extra[field];
+    await eventSource.emit(event_types.MESSAGE_UPDATED, index);
+    if (!keepTranslation || !saved.display_text || message.extra?.display_text) return;
+    if (getContext().chat !== chat || chat[index] !== message || message.mes !== text) return;
+    message.extra = Object.assign(message.extra || {}, saved);
+    updateMessageBlock(index, message);
+    renderMessageSlots(index);
+    await getContext().saveChat();
 }
 
 function renderMessageSlots(mesId, eagerSlotId = null) {
@@ -3016,10 +3293,10 @@ function syncSlotCompatibility() {
     const settings = extension_settings[extensionName];
     const enabled = settings.translationCompatibility === 'slots';
     subscribeSlotTranslation(enabled);
-    if (configureSlotProtection(extension_settings['llm-translator-custom'], settings, enabled)) saveSettingsDebounced();
+    if (configureSlotProtection(extension_settings['llm-translator-custom'], settings, enabled)) persist();
     $('#autopic_translation_compatibility').val(enabled ? 'slots' : 'off');
     $('#autopic_translation_details').prop('hidden', !enabled);
-    $('#autopic_translation_detected').text(extension_settings['llm-translator-custom'] ? 'llm-translator-custom 감지됨 · 태그 치환 모드에서 사용할 수 있습니다.' : '번역 확장을 사용하는 경우 선택하세요.');
+    $('#autopic_translation_detected').text(extension_settings['llm-translator-custom'] ? 'llm-translator-custom 감지됨 · ‘글 사이’ 방식에서 사용할 수 있습니다.' : '번역 확장을 사용하는 경우 켜세요.');
 }
 
 function initializeSlotSettings() {
@@ -3027,20 +3304,24 @@ function initializeSlotSettings() {
     $('#autopic_translation_compatibility').on('change', function () {
         extension_settings[extensionName].translationCompatibility = this.value === 'slots' ? 'slots' : 'off';
         syncSlotCompatibility();
-        saveSettingsDebounced();
+        persist();
     });
     $('#autopic_convert_slots').on('click', convertCurrentChatSlots);
     // Extensions can initialize after AutoPic. This does not enable the option.
     if (event_types.APP_READY) eventSource.on(event_types.APP_READY, syncSlotCompatibility);
 }
 
-async function generateImageSlot(context, message, slot, prepared) {
-    const src = await sdCallWithRescale({ quiet: 'true' }, prepared.prompt || '', prepared.naiPayload);
+async function generateImageSlot(context, message, slot, prepared, styleId = '') {
+    const src = await sdCallWithRescale({ quiet: 'true' }, prepared.prompt || '', prepared.naiPayload, styleId);
     if (typeof src !== 'string' || !src.trim() || src.startsWith('Error')) throw new Error('AutoPic 이미지 생성에 실패했습니다.');
     // Never save a different chat if the user navigated away while generation was pending.
-    const index = getContext().chat?.indexOf(message) ?? -1;
-    if (index < 0) { toastr.warning('이미지 생성은 완료됐지만 채팅이 바뀌어 슬롯에 연결하지 않았습니다.'); return; }
-    if (!writeSlot(message, slot.id, { src, editText: prepared.editText || slot.record.editText || prepared.prompt })) {
+    // A reload of the same chat replaces the message object, but its slot marker stays.
+    const { chat } = getContext();
+    if (!chat.includes(message)) message = chat.find(item => [item.mes, ...(item.swipes || [])].some(text => slotIds(text).includes(slot.id)));
+    const index = chat.indexOf(message);
+    if (index < 0) { offerLostImage(src); return; }
+    const record = slotRecord(message, slot.id) || slot.record;
+    if (!writeSlot(message, slot.id, addSlotPage(record, { src, editText: prepared.editText || slot.record.editText || prepared.prompt, style: recentImageStyle(src) }))) {
         throw new Error('이미지 생성은 완료됐지만 원래 슬롯을 찾지 못했습니다.');
     }
     // Start loading the generated image without waiting for the chat save round trip.
@@ -3048,7 +3329,7 @@ async function generateImageSlot(context, message, slot, prepared) {
     await context.saveChat();
     if (slotIds(message.mes).includes(slot.id) && (!display || !display.rendered.includes(slot.id))) {
         console.warn('[AutoPic] Slot display failed', { slotId: slot.id, reason: display?.failed[slot.id] || 'marker-not-rendered' });
-        toastr.warning('이미지는 저장됐지만 화면의 슬롯에 표시하지 못했습니다. 마지막 이미지 리롤은 해당 슬롯을 선택합니다.');
+        toastr.warning('그림은 저장했지만 화면에 표시하지 못했습니다. 채팅을 다시 열어 주세요.', '오토픽');
     } else {
         toastr.success('AutoPic 이미지 생성 및 저장 완료');
     }
@@ -3078,28 +3359,32 @@ async function convertCurrentChatSlots() {
             const template = document.createElement('template'); template.innerHTML = tag;
             const image = template.content.querySelector('img[data-autopic-id]');
             if (!image?.getAttribute('src')) continue;
-            candidates.push({ index, message, tag, src: image.getAttribute('src'), editText: getAutopicImagePrompt(message, image) });
+            const pages = imageHistory(message, image.getAttribute('data-autopic-id')).map(src => ({ src, editText: imageRecord(message, src)?.editText || '', style: imageStyle(message, src) }));
+            candidates.push({ index, message, tag, pages, style: imageStyle(message, image.getAttribute('src')), src: image.getAttribute('src'), editText: getAutopicImagePrompt(message, image) });
         }
     }
     if (!candidates.length) {
         const alreadyUsingSlots = context.chat.some(message => slotIds(message.mes).length > 0);
         toastr.info(alreadyUsingSlots
             ? '이미 번역용 방식을 사용 중인 이미지가 있습니다. 추가로 바꿀 예전 방식의 이미지는 없습니다.'
-            : '이 채팅에는 바꿀 수 있는 예전 태그 치환 이미지가 없습니다. 메시지에 따로 삽입한 이미지와 일반 첨부 이미지는 대상이 아닙니다.');
+            : '이 채팅에는 바꿀 수 있는 예전 ‘글 사이’ 이미지가 없습니다. 메시지에 따로 삽입한 이미지와 일반 첨부 이미지는 대상이 아닙니다.');
         return;
     }
-    if (!await callGenericPopup(`현재 채팅에서 예전 방식으로 글 사이에 넣은 이미지 ${candidates.length}개를 번역용 방식으로 바꾸고 저장합니다. 그림과 위치는 유지됩니다. 각 메시지에서 지금 선택한 답변만 바꾸며, 화살표로 넘겨 볼 수 있는 다른 답변은 그대로 둡니다. 기존 번역은 다시 해야 할 수 있습니다. 진행할까요?`, POPUP_TYPE.CONFIRM)) return;
+    if (!await showPopup(`현재 채팅에서 예전 방식으로 글 사이에 넣은 이미지 ${candidates.length}개를 번역용 방식으로 바꾸고 저장합니다. 그림과 위치는 유지됩니다. 각 메시지에서 지금 선택한 답변만 바꾸며, 화살표로 넘겨 볼 수 있는 다른 답변은 그대로 둡니다. 기존 번역은 다시 해야 할 수 있습니다. 진행할까요?`, POPUP_TYPE.CONFIRM)) return;
     if (getContext().chat !== context.chat || extension_settings[extensionName]?.translationCompatibility !== 'slots') return;
     const changed = new Set();
     for (const item of candidates) {
         if (context.chat[item.index] !== item.message) continue;
-        if (reserveSlot(item.message, item.tag, item.editText, item.src)) changed.add(item.index);
+        const before = item.message.mes, slot = reserveSlot(item.message, item.tag, item.editText, item.src);
+        if (!slot) continue;
+        syncTranslation(item.message, before, text => text.replace(item.tag, () => slotMarkup(slot.id)));
+        changed.add(item.index);
+        writeSlot(item.message, slot.id, { ...slot.record, style: item.style, ...(item.pages.length > 1 ? { images: item.pages } : {}) });
     }
     // Notify the normal edit lifecycle only for this explicitly requested conversion.
-    // The translator owns its cache/display fields; AutoPic never clears them itself.
     for (const index of changed) {
         const message = context.chat[index];
-        await eventSource.emit(event_types.MESSAGE_UPDATED, index);
+        await announceImageChange(index, message, !/data-autopic-id/.test(message.extra?.display_text));
         updateMessageBlock(index, message);
         renderMessageSlots(index);
     }
@@ -3141,6 +3426,9 @@ function observeAutopicMessageControls(mesId) {
             // Our own button insertions must not schedule another frame.
             observer.disconnect();
             try {
+                // 번역을 켜고 끄면 글이 통째로 다시 그려져 그림이나 그림 버튼이 빠진다.
+                renderMessageSlots(numericMesId);
+                attachTagControls(numericMesId);
                 addRerollButtonToMessage(numericMesId);
                 removeMobileToggleFromMessage(numericMesId);
             } finally { observer.observe(messageElement, { childList: true, subtree: true }); }
@@ -3166,16 +3454,32 @@ function initializeAllAutopicMessageControls() {
 function scheduleInlineGalleryControlRefresh(mesId) { refreshAutopicMessageControls(mesId); }
 
 function imageManagementButtons(mesId) {
-    return `<button type="button" class="autopic-record-clean fa-solid fa-broom" data-mesid="${mesId}" title="사용하지 않는 생성 정보 정리 (현재 이미지·리롤 원문 유지)" aria-label="사용하지 않는 생성 정보 정리"></button><button type="button" class="autopic-record-clear fa-solid fa-eraser" data-mesid="${mesId}" title="이 메시지의 생성 정보 삭제 (이미지 유지)" aria-label="생성 정보 삭제"></button>`;
+    return `<button type="button" class="autopic-set-cover fa-solid fa-palette" title="지금 그림체의 표지로 지정" aria-label="지금 그림체의 표지로 지정"></button><button type="button" class="autopic-record-clean fa-solid fa-broom" data-mesid="${mesId}" title="사용하지 않는 생성 정보 정리 (현재 이미지·리롤 원문 유지)" aria-label="사용하지 않는 생성 정보 정리"></button><button type="button" class="autopic-record-clear fa-solid fa-eraser" data-mesid="${mesId}" title="이 메시지의 생성 정보 삭제 (이미지 유지)" aria-label="생성 정보 삭제"></button>`;
 }
 
 // Capture before ST's native overswipe emits IMAGE_SWIPED and invokes its generator.
 function routeAutopicImageClick(event) {
-    const control = event.target.closest?.('#chat .mes .autopic-image-reroll-button, #chat .mes .reroll-trigger, #chat .mes .mes_img_swipe_right, #chat .mes .mes_img_swipe_left, #chat .mes .mes_img_swipe_counter, #chat .mes .sd_message_gen, #chat .mes .mes_media_delete, #chat .mes .autopic-record-clean, #chat .mes .autopic-record-clear');
+    const control = event.target.closest?.('#chat .mes .autopic-page-turn, #chat .mes .autopic-delete-image, #chat .mes .autopic-image-reroll-button, #chat .mes .reroll-trigger, #chat .mes .mes_img_swipe_right, #chat .mes .mes_img_swipe_left, #chat .mes .mes_img_swipe_counter, #chat .mes .sd_message_gen, #chat .mes .mes_media_delete, #chat .mes .autopic-set-cover, #chat .mes .autopic-record-clean, #chat .mes .autopic-record-clear');
     if (!control) return;
     const block = control.closest('.mes'), mesId = Number(block.getAttribute('mesid'));
     const message = getContext().chat?.[mesId];
     if (!message) return;
+    if (control.matches('.autopic-page-turn')) {
+        event.preventDefault(); event.stopImmediatePropagation();
+        turnImagePage(mesId, control);
+        return;
+    }
+    if (control.matches('.autopic-delete-image')) {
+        event.preventDefault(); event.stopImmediatePropagation();
+        void deleteChatImage(mesId, control.closest('.autopic-tag-img-wrapper')?.querySelector('img'));
+        return;
+    }
+    if (control.matches('.autopic-set-cover')) {
+        event.preventDefault(); event.stopImmediatePropagation();
+        const picture = control.closest('.autopic-tag-img-wrapper, .mes_media_container')?.querySelector('img');
+        saveStyleCover(picture?.getAttribute('src') || '');
+        return;
+    }
     if (control.matches('.autopic-record-clean, .autopic-record-clear')) {
         event.preventDefault(); event.stopImmediatePropagation();
         void manageImageRecords(mesId, control.matches('.autopic-record-clear')); return;
@@ -3229,7 +3533,7 @@ function addRerollButtonToMessage(mesId) {
         if (!$aux.length) { $aux = $('<div class="autopic-aux-controls autopic-aux-gallery"></div>'); $media.append($aux); }
         if (!$aux.find('.autopic-record-clean').length) $aux.append(imageManagementButtons(mesId));
         if (!$this.find('.autopic-image-reroll-button').length) {
-            const rerollBtn = `<div title="Generate Another Image" class="right_menu_button fa-solid fa-rotate autopic-image-reroll-button interactable" role="button" tabindex="0"></div>`;
+            const rerollBtn = `<div title="다시 뽑기" class="right_menu_button fa-solid fa-rotate autopic-image-reroll-button interactable" role="button" tabindex="0"></div>`;
             
             const deleteBtn = $this.find('.mes_media_delete');
             if (deleteBtn.length) {
@@ -3317,17 +3621,18 @@ function clearManualGallery(message) {
 }
 
 function syncManualTranslation(message, oldText, newText, paragraphs, items, options) {
-    const extra = message.extra;
-    for (const field of ['display_text', 'original_translation_backup']) {
-        if (typeof extra[field] !== 'string') continue;
-        if (extra[field] === oldText) { extra[field] = newText; continue; }
-        const text = options.mode === 'replace' ? removeManualArtifacts(extra[field]) : extra[field];
+    message.mes = newText;
+    syncTranslation(message, oldText, value => {
+        const text = options.mode === 'replace' ? stripSlotLeftovers(removeManualArtifacts(value)) : value;
         const translated = manualParagraphs(text, stripAutopicRuntimeMarkup);
         // A translation may merge paragraphs. Preserve its text and place images at the bottom then.
         const mapped = translated.length === paragraphs.length ? items : items.map(item => ({...item, after:'bottom'}));
-        extra[field] = insertManualIllustrations(text, translated, mapped);
-    }
-    if (typeof extra.original_text_for_translation === 'string') extra.original_text_for_translation = newText;
+        return insertManualIllustrations(text, translated, mapped);
+    });
+}
+
+function withoutImageSources(text) {
+    return String(text ?? '').replace(/<img\b[^>]*data-autopic-id=[^>]*>/gi, tag => tag.replace(/\ssrc="[^"]*"/i, ''));
 }
 
 function captureAutopicTextTarget(context, message) {
@@ -3340,15 +3645,17 @@ function captureAutopicTextTarget(context, message) {
     return {
         text,
         swipeId,
-        isCurrent(mesId) {
+        /** anyImage: 글 속 그림을 다른 그림으로 넘긴 것은 바뀐 것으로 치지 않는다. */
+        isCurrent(mesId, anyImage = false) {
+            const same = (a, b) => a === b || (anyImage && withoutImageSources(a) === withoutImageSources(b));
             const current = getContext();
             if (current.chat !== chat || current.chatId !== chatId) return false;
             if (mesId === undefined ? !chat.includes(message) : chat[mesId] !== message) return false;
-            if (message.swipe_id !== rawSwipeId || message.mes !== text) return false;
+            if (message.swipe_id !== rawSwipeId || !same(message.mes, text)) return false;
             if (!Number.isInteger(swipeId) || swipeId < 0) return false;
 
             const swipes = message.swipes;
-            if (swipes?.[swipeId] !== savedText) return false;
+            if (!same(swipes?.[swipeId], savedText)) return false;
             // ST can select the next swipe before its text has been generated.
             if (!Array.isArray(swipes) || swipes.length === 0) return swipeId === 0;
             return (rawSwipeId != null || swipes.length === 1) && typeof savedText === 'string';
@@ -3359,7 +3666,7 @@ function captureAutopicTextTarget(context, message) {
 async function handleManualGenerate(mesId) {
     if (manualGenerationBusy) { toastr.info('이미 수동 생성창이 열려 있거나 생성 중입니다.'); return; }
     if (!isDirect(getNaiParams()) && !SlashCommandParser.commands['sd']) {
-        toastr.error('Stable Diffusion extension not loaded.');
+        toastr.error('ST 이미지 생성 확장이 꺼져 있습니다. 확장을 켜거나 그림체 탭에서 NovelAI 직접 생성을 선택해 주세요.', '오토픽');
         return;
     }
     const context = getContext(), message = context.chat?.[Number(mesId)];
@@ -3367,6 +3674,8 @@ async function handleManualGenerate(mesId) {
     manualGenerationBusy = true;
     const target = captureAutopicTextTarget(context, message);
     const { text: oldText, swipeId } = target;
+    const completed = [];
+    let inserted = false;
     const assertCurrent = () => {
         if (!target.isCurrent()) throw new Error('답변이 바뀌었거나 아직 생성 중이라 수동 생성을 중단했습니다. 생성이 끝난 답변에서 다시 시도해 주세요.');
     };
@@ -3375,19 +3684,19 @@ async function handleManualGenerate(mesId) {
         const library = getCurrentAutopicCharacterPromptsForNai();
         const manual = getManualParams();
         const existing = hasExistingManualImages(message);
-        const selectedOptions = await showManualGenerationOptions({existing, lastOptions:manual.lastOptions, popup:callGenericPopup, popupType:POPUP_TYPE.CONFIRM, warn:text => toastr.warning(text)});
+        const selectedOptions = await showManualGenerationOptions({theme:currentTheme(), styleText:styleStateText(styles.view()), existing, lastOptions:manual.lastOptions, popup:showPopup, popupType:POPUP_TYPE.CONFIRM, warn:text => toastr.warning(text)});
         if (!selectedOptions) return;
         assertCurrent();
         const { mode, ...preferences } = selectedOptions;
         manual.lastOptions = { ...manual.lastOptions, ...preferences, ...(existing ? { mode } : {}) };
-        saveSettingsDebounced();
+        persist();
 
         const options = { ...selectedOptions };
         const baseText = options.mode === 'replace' ? removeManualArtifacts(oldText) : oldText;
         const paragraphs = manualParagraphs(baseText, stripAutopicRuntimeMarkup);
         if (!paragraphs.length && options.placement === 'free') options.placement = 'bottom';
         toastr.info('AutoPic 수동 생성: 장면별 프롬프트 작성 중...');
-        const generatedText = await requestManualPrompt({profileId:manual.profileId,
+        const generatedText = await requestManualPrompt({profileId:liveProfileId(manual.profileId),
             prompt:buildManualAutopicPrompt(context.chat.indexOf(message), options, paragraphs, library),
             maxTokens:(Number(manual.maxTokens) || MANUAL_DEFAULTS.maxTokens) * options.count,
             generateRaw, profileService:ConnectionManagerRequestService});
@@ -3396,7 +3705,6 @@ async function handleManualGenerate(mesId) {
             const parsed = parseAutopic(decodeHtmlAttribute(text), library, decodeHtmlAttribute);
             return {prompt:parsed?.prompt || '', naiPayload:parsed, editText:text};
         });
-        const completed = [];
         let failure;
         for (let i = 0; i < plan.length; i++) {
             assertCurrent();
@@ -3420,10 +3728,10 @@ async function handleManualGenerate(mesId) {
         });
         const newText = insertManualIllustrations(baseText, paragraphs, items);
         syncManualTranslation(message, oldText, newText, paragraphs, items, options);
-        message.mes = newText;
+        inserted = true;
         if (typeof message.swipes?.[swipeId] === 'string') message.swipes[swipeId] = newText;
         for (const item of items) {
-            if (slots) writeSlot(message, item.id, {src:item.src, editText:item.prepared.editText});
+            if (slots) writeSlot(message, item.id, {src:item.src, editText:item.prepared.editText, style:recentImageStyle(item.src)});
             else message.extra.autopic_last_payload = {image:imageKey(item.src)};
         }
         cleanMessageImageRecords(message);
@@ -3433,13 +3741,14 @@ async function handleManualGenerate(mesId) {
         appendMediaToMessage(message, $('.mes[mesid="' + index + '"]'));
         renderMessageSlots(index);
         await context.saveChat();
-        await eventSource.emit(event_types.MESSAGE_UPDATED, index);
-        await eventSource.emit(event_types.MESSAGE_RENDERED, index);
+        await announceImageChange(index, message);
+        finishImageMessage(index);
         refreshAutopicMessageControls(index);
         if (failure) toastr.warning(items.length + '/' + plan.length + '개를 저장했습니다. 나머지는 생성하지 못했습니다: ' + (failure.message || failure));
         else toastr.success('AutoPic 삽화 ' + items.length + '개 생성 완료');
     } catch (error) {
         console.error('[AutoPic] Manual generation failed:', error);
+        if (!inserted) for (const item of completed) offerLostImage(item.src);
         toastr.error(error?.message || 'AutoPic 수동 생성 중 오류가 발생했습니다.');
     } finally { manualGenerationBusy = false; }
 }
@@ -3449,7 +3758,7 @@ async function handleReroll(mesId, currentPrompt, targetAutopicId = null, target
     targetAutopicId = decodeHtmlAttribute(String(targetAutopicId ?? ''));
     targetImageSrc = decodeHtmlAttribute(String(targetImageSrc ?? ''));
     if (!isDirect(getNaiParams()) && !SlashCommandParser.commands['sd']) {
-        toastr.error("Stable Diffusion extension not loaded.");
+        toastr.error('ST 이미지 생성 확장이 꺼져 있습니다. 확장을 켜거나 그림체 탭에서 NovelAI 직접 생성을 선택해 주세요.', '오토픽');
         return;
     }
     
@@ -3461,7 +3770,7 @@ async function handleReroll(mesId, currentPrompt, targetAutopicId = null, target
     const { text: initialText, swipeId: rerollSwipeId } = target;
     function canUpdateRerollTarget() {
         // Slots resolve their owning swipe by marker when the image completes.
-        if (targetSlotId || target.isCurrent(mesId)) return true;
+        if (targetSlotId || target.isCurrent(mesId, true)) return true;
         toastr.warning('텍스트 답변이 바뀌었거나 아직 생성 중이라 삽화 리롤을 적용하지 않았습니다. 해당 답변에서 다시 시도해 주세요.');
         return false;
     }
@@ -3715,37 +4024,36 @@ async function handleReroll(mesId, currentPrompt, targetAutopicId = null, target
 
     let editedPrompts = foundItems.map(item => item.prompt);
 
-    let popupHtml = `<div class="reroll_popup_container" style="min-width:300px;">
-        <h3 style="margin-bottom:15px; border-bottom:1px solid #4a90e2; padding-bottom:5px;">이미지 다시 생성</h3>
-        <p style="font-size:0.85rem; color:#aaa; margin-bottom:15px;">교체할 이미지를 선택하거나 프롬프트를 수정하세요:</p>`;
-    
+    const dialog = el('div', `ap-root ap-dialog theme-${currentTheme()}`);
+    dialog.append(dialogTitle('다시 뽑기'));
+    const styleView = styles.view();
+    let styleId = '';
+    if (styleView.direct && styleView.styles.length) {
+        const field = el('label', 'ap-field', '그림체'), select = el('select', 'ap-input');
+        select.add(new Option(`지금 설정 (${styleStateText(styleView)})`, ''));
+        for (const style of styleView.styles) select.add(new Option(`이번만 ${style.name}`, style.id));
+        select.addEventListener('change', () => { styleId = select.value; });
+        field.append(select);
+        dialog.append(field);
+    } else dialog.append(el('p', 'ap-help ap-first', `그림체: ${styleStateText(styleView)}`));
     foundItems.forEach((item, idx) => {
-        const typeLabel = item.type === 'tag' ? '태그 치환 모드' : '메시지에 삽입 모드';
-        const isChecked = idx === selectedIdx ? 'checked' : '';
-        popupHtml += `
-            <div class="prompt_option_item" style="margin-bottom:15px; padding:12px; background:rgba(0,0,0,0.2); border:1px solid #333; border-radius:8px;">
-                <div style="display:flex; align-items:center; gap:10px; margin-bottom:8px;">
-                    <input type="radio" name="reroll_prompt_choice" class="reroll_radio" id="prompt_choice_${idx}" value="${idx}" ${isChecked}>
-                    <label for="prompt_choice_${idx}" style="font-weight:bold; color:#4a90e2; cursor:pointer;">#${idx + 1} ${typeLabel}</label>
-                </div>
-                <textarea class="reroll_textarea text_pole" data-idx="${idx}" rows="3" style="width: 100%; background:#111; color:#fff; border:1px solid #444; border-radius:5px; padding:8px;">${escapeHtmlAttribute(String(item.prompt))}</textarea>
-            </div>
-        `;
-    });
-    popupHtml += `</div>`;
-
-    $(document).on('change.autopicPopup', '.reroll_radio', function() {
-        selectedIdx = parseInt($(this).val());
-    });
-    $(document).on('input.autopicPopup', '.reroll_textarea', function() {
-        const idx = $(this).data('idx');
-        editedPrompts[idx] = $(this).val();
+        const box = el('div', 'ap-reroll-item'), label = el('label'), radio = el('input'), text = el('textarea', 'ap-input');
+        radio.type = 'radio';
+        radio.name = 'autopic_reroll_choice';
+        radio.checked = idx === selectedIdx;
+        radio.hidden = foundItems.length === 1;
+        radio.addEventListener('change', () => { selectedIdx = idx; });
+        label.append(radio, document.createTextNode(foundItems.length === 1 ? '프롬프트' : `${idx + 1}번 그림`));
+        text.rows = foundItems.length === 1 ? 7 : 3;
+        text.value = String(item.prompt ?? '');
+        text.setAttribute('aria-label', `${idx + 1}번 그림 프롬프트`);
+        text.addEventListener('input', () => { editedPrompts[idx] = text.value; });
+        text.addEventListener('focus', () => { radio.checked = true; selectedIdx = idx; });
+        box.append(label, text);
+        dialog.append(box);
     });
 
-    const result = await callGenericPopup(popupHtml, POPUP_TYPE.CONFIRM, '', { okButton: 'Generate', cancelButton: 'Cancel' });
-
-    $(document).off('change.autopicPopup', '.reroll_radio');
-    $(document).off('input.autopicPopup', '.reroll_textarea');
+    const result = await showPopup(dialog, POPUP_TYPE.CONFIRM, '', { okButton: '다시 뽑기', cancelButton: '취소', wide: true, allowVerticalScrolling: true });
 
     if (result && canUpdateRerollTarget()) {
         const finalPrompt = editedPrompts[selectedIdx];
@@ -3767,31 +4075,47 @@ async function handleReroll(mesId, currentPrompt, targetAutopicId = null, target
             try {
                 toastr.info("이미지 생성 중...");
                 if (targetItem.slotId) {
-                    await generateImageSlot(context, message, { id: targetItem.slotId, record: sourceRecord }, generationPrompt);
+                    await generateImageSlot(context, message, { id: targetItem.slotId, record: sourceRecord }, generationPrompt, styleId);
                     return;
                 }
                 const resultUrl = await sdCallWithRescale(
                     { quiet: 'true' },
                     generationPrompt.prompt,
                     generationPrompt.naiPayload,
+                    styleId,
                 );
-                if (!canUpdateRerollTarget()) return;
+                if (!target.isCurrent(mesId, true)) {
+                    if (typeof resultUrl === 'string' && resultUrl.trim() && !resultUrl.startsWith('Error')) offerLostImage(resultUrl);
+                    return;
+                }
                 
                 if (typeof resultUrl === 'string' && !resultUrl.startsWith('Error')) {
-                    const currentInsertType = extension_settings[extensionName].insertType;
-                    const scrollState = currentInsertType === INSERT_TYPE.REPLACE
+                    // 고른 그림이 있던 자리(글 속 / 메시지 아래)를 따른다. 자리를 모를 때만 삽입 방식을 본다.
+                    const inText = /^<img\b/i.test(targetItem.originalTag || '')
+                        || (extension_settings[extensionName].insertType === INSERT_TYPE.REPLACE && !Number.isInteger(targetItem.swipeIdx));
+                    const scrollState = inText
                         ? captureMessageScrollState(mesId)
                         : null;
+                    let keepTranslation = true;
 
 
-                    if (currentInsertType === INSERT_TYPE.REPLACE) {
+                    if (inText) {
                         // 다음 재생성에서도 구조 전체를 복원할 수 있도록
                         // 원본 프롬프트는 message.extra에 보존한다
                         const titleForTag = generationPrompt.editText || generationPrompt.prompt || '';
-                        const newTag = createAutopicImageTag(resultUrl, titleForTag, 'tag', message);
+                        const template = document.createElement('template');
+                        template.innerHTML = targetItem.originalTag || '';
+                        const oldImage = template.content.querySelector('img'), oldSrc = oldImage?.getAttribute('src');
+                        const tagId = oldImage?.getAttribute('data-autopic-id') || `tag-${createAutopicId()}`;
+                        if (oldSrc && !imageRecord(message, oldSrc)) rememberImage(message, oldSrc, getAutopicImagePrompt(message, oldImage));
+                        addImageHistory(message, tagId, oldSrc, resultUrl);
+                        const newTag = createAutopicImageTag(resultUrl, titleForTag, 'tag', message, tagId);
+                        const before = message.mes;
                         message.mes = targetItem.originalTag
                             ? replaceExactAutopicTargetOrAppend(message.mes, targetItem.originalTag, newTag)
                             : replaceFirstAutopicImageOrAppend(message.mes, newTag);
+                        if (targetItem.originalTag) syncTranslation(message, before, text => text.replace(targetItem.originalTag, () => newTag));
+                        keepTranslation = !!message.extra?.display_text?.includes(newTag);
                     } 
 
                     else {
@@ -3828,32 +4152,31 @@ async function handleReroll(mesId, currentPrompt, targetAutopicId = null, target
                         message.extra.inline_image = true;
                     }
 
-                    if (currentInsertType === INSERT_TYPE.REPLACE && typeof message.swipes?.[rerollSwipeId] === 'string') {
+                    if (inText && typeof message.swipes?.[rerollSwipeId] === 'string') {
                         message.swipes[rerollSwipeId] = message.mes;
                     }
-                    if (currentInsertType !== INSERT_TYPE.REPLACE) syncGalleryMedia(message, resultUrl, null, ST_MEDIA);
+                    if (!inText) syncGalleryMedia(message, resultUrl, null, ST_MEDIA);
                     updateMessageBlock(mesId, message);
-                    if (currentInsertType === INSERT_TYPE.REPLACE) {
+                    if (inText) {
                         scheduleMessageScrollRestore(scrollState);
                     }
-                    if (currentInsertType !== INSERT_TYPE.REPLACE) {
+                    if (!inText) {
                         appendMediaToMessage(message, $(`.mes[mesid="${mesId}"]`));
                         observeAutopicMessageControls(mesId);
                         addRerollButtonToMessage(mesId);
                         scheduleInlineGalleryControlRefresh(mesId, [0, 50, 150, 350]);
                     }
                     cleanMessageImageRecords(message);
-        await context.saveChat();
-                    
-                    await eventSource.emit(event_types.MESSAGE_UPDATED, mesId);
-                    await eventSource.emit(event_types.MESSAGE_RENDERED, mesId);
-                    if (currentInsertType === INSERT_TYPE.REPLACE) {
+                    await context.saveChat();
+                    await announceImageChange(Number(mesId), message, keepTranslation);
+                    finishImageMessage(mesId);
+                    if (inText) {
                         scheduleMessageScrollRestore(scrollState);
                     }
                     
-                    toastr.success(currentInsertType === INSERT_TYPE.REPLACE ? "이미지가 교체되었습니다." : "새 이미지 페이지가 추가되었습니다.");
+                    toastr.success(inText ? "새 그림을 넣었습니다. 이전 그림은 그림 아래 화살표로 볼 수 있습니다." : "새 이미지 페이지가 추가되었습니다.");
                 } else {
-                    toastr.error("생성 실패: SD 익스텐션 응답 확인 필요");
+                    toastr.error('그림을 만들지 못했습니다. ST 이미지 생성 확장의 설정을 확인해 주세요.', '오토픽');
                 }
             } catch (e) { 
                 console.error(e);
@@ -3869,17 +4192,44 @@ async function handleReroll(mesId, currentPrompt, targetAutopicId = null, target
  * /api/novelai/generate-image 요청을 가로채서 자동으로 주입하므로
  * 여기서는 별도 처리가 필요 없다.
  */
-async function sdCallWithRescale(args, prompt, naiPayload = null) {
-    if (isDirect(getNaiParams())) {
+async function sdCallWithRescale(args, prompt, naiPayload = null, styleId = '') {
+    const previous = generation.queue;
+    let release;
+    generation.queue = new Promise(resolve => { release = resolve; });
+    generation.waiting++;
+    scheduleUiSync();
+    await previous;
+    generation.waiting--;
+    generation.active = true;
+    generation.startedAt = Date.now();
+    scheduleUiSync();
+    try {
+        const nai = withStyle(getNaiParams(), styleId);
+        const { active, modified, styles: available } = styles.view();
+        const styleName = styleId ? available.find(style => style.id === styleId)?.name : active && `${active.name}${modified ? ' (수정됨)' : ''}`;
+        const src = await requestImage(args, prompt, naiPayload, nai);
+        if (typeof src === 'string' && src.trim() && !src.startsWith('Error')) {
+            if (isDirect(nai)) rememberStyleImage(nai, styleId || (!modified && active?.id), src);
+            rememberRecentImage(src, styleName);
+        }
+        return src;
+    } finally {
+        generation.active = false;
+        release();
+        scheduleUiSync();
+    }
+}
+
+async function requestImage(args, prompt, naiPayload, nai) {
+    if (isDirect(nai)) {
         // Structured requests own their character list. Plain/old pic inputs still need
         // the library which the legacy interceptor used to inject automatically.
         const payload = naiPayload ?? preparePromptForGeneration(prompt).naiPayload ?? {
             prompt, characterPrompts: getCurrentAutopicCharacterPromptsForNai(),
         };
         return generateDirect({
-            nai: getNaiParams(), prompt, payload, library: getCurrentAutopicCharacterPromptsForNai(), context: getContext(),
+            nai, prompt, payload, library: getCurrentAutopicCharacterPromptsForNai(), context: getContext(),
             getHeaders: getRequestHeaders, saveImage: saveBase64AsFile,
-            letterbox: letterboxToReferenceCanvas,
         });
     }
     const previousPendingNaiPayload = pendingNaiPayload;
@@ -3910,154 +4260,373 @@ function resolveRerollGenerationPrompt(finalPrompt, targetItem, message, current
 }
 
 function buildStoredAutopicPayload(generationPrompt, message, src) {
-    return rememberImage(message, src, generationPrompt?.editText || generationPrompt?.prompt || '');
+    return rememberImage(message, src, generationPrompt?.editText || generationPrompt?.prompt || '', recentImageStyle(src));
 }
 
 function applyTheme(theme) {
-    const container = $('#autopic_settings_container');
-    if (!container.length) return;
-    
-    if (container.hasClass(`theme-${theme}`)) return;
-    container.removeClass('theme-dark theme-light theme-pink');
-    container.addClass(`theme-${theme}`);
+    $('#autopic_settings_container').removeClass(THEMES.map(name => `theme-${name}`).join(' ')).addClass(`theme-${theme}`);
 }
-eventSource.on(event_types.MESSAGE_RECEIVED, async () => {
-    if (!extension_settings[extensionName] || extension_settings[extensionName].insertType === INSERT_TYPE.DISABLED) return;
-
-    const context = getContext();
-    const message = context.chat[context.chat.length - 1];
-    if (!message || message.is_user) return;
-
+function findPicRequests(message) {
     let regex;
     try {
-        let rawRegex = regexFromString(extension_settings[extensionName].promptInjection.regex);
+        const rawRegex = regexFromString(extension_settings[extensionName].promptInjection.regex);
         regex = new RegExp(rawRegex.source, rawRegex.flags.includes('g') ? rawRegex.flags : rawRegex.flags + 'g');
     } catch (e) {
         regex = /<pic[^>]*\sprompt="([^"]*)"[^>]*?>/g;
     }
+    return extractPicRequests(stripAutopicImagesForStructuredScan(message.mes), regex);
+}
 
-    const picRequests = extractPicRequests(stripAutopicImagesForStructuredScan(message.mes), regex);
+eventSource.on(event_types.MESSAGE_RECEIVED, () => {
+    if (!extension_settings[extensionName] || extension_settings[extensionName].insertType === INSERT_TYPE.DISABLED) return;
+    const message = getContext().chat.at(-1);
+    if (message && !message.is_user) drawReply(message, findPicRequests(message));
+});
+
+// ST는 답변이 중간에 끊기거나 멈추면 MESSAGE_RECEIVED를 보내지 않을 때가 있고, 태그가 잘려 오기도 한다.
+// 답변이 끝난 뒤 그리지 못한 태그가 남았으면 조용히 넘어가지 않고 알려 준다.
+const startedTags = new Set();
+let replyTurn = null;
+eventSource.on(event_types.GENERATION_STARTED, (type, _options, dryRun) => {
+    if (dryRun || type === 'quiet' || type === 'impersonate') return;
+    const { chat, chatId } = getContext();
+    startedTags.clear();
+    replyTurn = { chatId, before: chat.at(-1)?.mes, stopped: false };
+});
+eventSource.on(event_types.GENERATION_STOPPED, () => { if (replyTurn) replyTurn.stopped = true; });
+eventSource.on(event_types.GENERATION_ENDED, () => {
+    const turn = replyTurn;
+    replyTurn = null;
+    if (turn) setTimeout(() => { if (!replyTurn) reportMissedTags(turn); }, 1500);
+});
+
+function reportMissedTags({ chatId, before, stopped }) {
+    const context = getContext(), message = context.chat?.at(-1);
+    if (extension_settings[extensionName]?.insertType === INSERT_TYPE.DISABLED || context.chatId !== chatId) return;
+    if (!message || message.is_user || message.is_system || message.mes === before) return;
+    const missed = findPicRequests(message).filter(request => !startedTags.has(request.fullTag));
+    if (missed.length) {
+        toastr.warning('답변에 그림 태그가 있지만 답변이 중간에 멈춰 그리지 않았습니다. 여기를 누르면 그립니다.', '오토픽', { timeOut: 15000, extendedTimeOut: 8000, onclick: () => {
+            const { chat } = getContext();
+            if (chat.includes(message)) drawReply(message, findPicRequests(message).filter(request => !startedTags.has(request.fullTag)));
+        } });
+        return;
+    }
+    const text = decodeHtmlAttribute(String(message.mes || '')), count = pattern => (text.match(pattern) || []).length;
+    if (stopped || count(/<autopic\b/gi) <= count(/<\/autopic>/gi)) return;
+    toastr.warning(context.powerUserSettings?.trim_sentences
+        ? '그림 태그가 잘려서 그리지 못했습니다. ST 설정의 ‘불완전한 문장 자르기’가 태그를 자를 수 있으니 꺼 주세요.'
+        : '그림 태그가 끝까지 오지 않아 그리지 못했습니다. AI 답변이 중간에 끊겼거나 최대 응답 길이가 모자랐을 수 있습니다.', '오토픽', { timeOut: 12000 });
+}
+
+/** 그리는 동안 채팅을 다시 불러오면 같은 답변도 새 객체가 된다. 같은 자리의 같은 글이면 그 답변으로 본다. */
+function currentReply(message, { chatId, index, text }) {
+    const { chat, chatId: currentId } = getContext();
+    if (chat.includes(message)) return message;
+    const candidate = currentId === chatId ? chat[index] : null;
+    return candidate && !candidate.is_user && candidate.mes === text ? candidate : null;
+}
+
+function drawReply(message, picRequests) {
     if (picRequests.length === 0) return;
+    const context = getContext();
+    for (const request of picRequests) startedTags.add(request.fullTag);
 
     if (useImageSlots()) {
         // Reserve synchronously, before CHARACTER_MESSAGE_RENDERED starts translation.
-        const work = picRequests.map(request => ({ request, slot: reserveSlot(message, request.fullTag, request.editText || request.prompt) })).filter(item => item.slot);
-        updateMessageBlock(context.chat.indexOf(message), message);
+        const work = [];
+        for (const request of picRequests) {
+            const before = message.mes, source = sourceTag(before, request.fullTag);
+            const slot = reserveSlot(message, source, request.editText || request.prompt);
+            if (!slot) continue;
+            syncTranslation(message, before, text => source ? text.replace(source, () => slotMarkup(slot.id)) : text);
+            work.push({ request, slot });
+        }
+        // 스트리밍이 아니면 답변이 아직 화면에 없다. 그때는 ST가 곧 이 글로 그린다.
+        const index = context.chat.indexOf(message);
+        if (document.querySelector(`#chat .mes[mesid="${index}"]`)) updateMessageBlock(index, message);
         void (async () => {
             try {
                 await context.saveChat();
-                for (const { slot, request } of work) await generateImageSlot(context, message, slot, request);
-            } catch (error) { toastr.error(error?.message || 'AutoPic 이미지 생성 실패'); }
+            } catch (error) { console.warn('[AutoPic] Slot save failed', error); }
+            // 한 장이 실패해도 나머지는 계속 만든다.
+            for (const { slot, request } of work) {
+                try { await generateImageSlot(context, message, slot, request); }
+                catch (error) { toastr.error(error?.message || 'AutoPic 이미지 생성 실패', '오토픽'); }
+            }
         })();
         return;
     }
 
-    setTimeout(async () => {
+    const origin = { chatId: context.chatId, index: context.chat.indexOf(message), text: message.mes };
+    setTimeout(() => generateForMessage(message, picRequests, origin).catch(error => {
+        console.error('[AutoPic] 오류:', error);
+        toastr.error(error?.message || '이미지 생성 과정에서 오류가 발생했습니다.', '오토픽');
+    }), 200);
+}
+
+/** 그림만 담은 메시지를 채팅 끝에 추가한다. 다음 답변의 프롬프트에는 들어가지 않는다. */
+async function postImageMessage(context, source, { src, editText }) {
+    const post = {
+        name: source.name, is_user: false, is_system: true, send_date: source.send_date, mes: '', extra: {},
+        ...(source.force_avatar ? { force_avatar: source.force_avatar } : {}),
+        ...(source.original_avatar ? { original_avatar: source.original_avatar } : {}),
+    };
+    rememberImage(post, src, editText, recentImageStyle(src));
+    if (ST_MEDIA.MEDIA_TYPE?.IMAGE) syncGalleryMedia(post, src, null, ST_MEDIA);
+    else Object.assign(post.extra, { image: src, image_swipes: [src], inline_image: true });
+    context.chat.push(post);
+    const index = context.chat.length - 1;
+    context.addOneMessage(post);
+    await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, index, 'extension');
+}
+
+async function generateForMessage(message, picRequests, origin) {
+    const context = getContext();
+    message = currentReply(message, origin);
+    if (!message) return;
+    const insertType = currentInsertType(extension_settings[extensionName]);
+    const textSwipeId = getCurrentTextSwipeId(message);
+    const total = picRequests.length;
+    const done = [], failures = [];
+    toastr.info(total === 1 ? '그림을 만들고 있습니다.' : `그림 ${total}장을 만들고 있습니다.`, '오토픽');
+
+    for (const request of picRequests) {
+        const prompt = String(request.prompt || '').trim();
+        if (!prompt && !request.naiPayload?.characterPrompts?.length) continue;
         try {
-            const currentIdx = context.chat.indexOf(message);
-            if (currentIdx === -1) return; 
-
-            const insertType = extension_settings[extensionName].insertType;
-            const total = picRequests.length;
-            
-            toastr.info(`${total}개의 이미지 생성을 시작합니다...`, "AutoPic", { "progressBar": true });
-            
-            if (!message.extra) message.extra = {};
-            if (!Array.isArray(message.extra.image_swipes)) message.extra.image_swipes = [...gallerySources(message)];
-            
-            const messageElement = $(`.mes[mesid="${currentIdx}"]`);
-            let hasChanged = false;
-            let lastImageResult = null;
-            let lastPromptUsed = "";
-            let updatedMes = message.mes;
-            const textSwipeId = getCurrentTextSwipeId(message);
-            const currentTextSwipePayloads = [];
-            const newGalleryImages = [];
-
-            for (let i = 0; i < picRequests.length; i++) {
-                toastr.info(`이미지 생성 중... (${i + 1} / ${total})`, "AutoPic", { "timeOut": 2000 });
-
-                const request = picRequests[i];
-                const fullTag = request.fullTag;
-                const prompt = request.prompt || '';
-                const editText = request.editText || prompt;
-                
-                if (!prompt.trim() && !request.naiPayload?.characterPrompts?.length) continue;
-
-                const result = await sdCallWithRescale({ quiet: 'true' }, prompt.trim(), request.naiPayload);
-                
-                if (typeof result === 'string' && result.trim().length > 0 && !result.startsWith('Error')) {
-                    hasChanged = true;
-                    lastImageResult = result;
-                    lastPromptUsed = editText.trim();
-                    
-				if (insertType === INSERT_TYPE.INLINE) {
-					message.extra.image_swipes.push(result);
-					if (!Array.isArray(message.extra.autopic_swipe_payloads)) message.extra.autopic_swipe_payloads = [];
-					const storedPayload = buildStoredAutopicPayload({
-						editText,
-						prompt,
-						naiPayload: request.naiPayload,
-					}, message, result);
-					message.extra.autopic_swipe_payloads.push(storedPayload);
-					currentTextSwipePayloads.push(storedPayload);
-                    newGalleryImages.push(result);
-					updatedMes = replaceOrAppendAutopicTag(updatedMes, fullTag, '').trim();
-				}
-				else if (insertType === INSERT_TYPE.REPLACE) {
-					const newTag = createAutopicImageTag(result, editText, `tag-${i}`, message);
-					updatedMes = replaceOrAppendAutopicTag(updatedMes, fullTag, newTag);
-				}
-                } else {
-                    toastr.error(`${i + 1}번째 이미지 생성에 실패했습니다.`);
-                }
-            }
-
-            if (hasChanged) {
-				message.extra.title = isDirect(getNaiParams()) ? 'AutoPic' : lastPromptUsed;
-				if (Array.isArray(message.extra.autopic_swipe_payloads) && message.extra.autopic_swipe_payloads.length > 0) {
-					const last = message.extra.autopic_swipe_payloads[message.extra.autopic_swipe_payloads.length - 1];
-					message.extra.autopic_last_payload = last;
-				}
-
-                if (insertType === INSERT_TYPE.INLINE) {
-                    message.mes = updatedMes;
-                    if (Array.isArray(message.swipes) && message.swipes[textSwipeId] !== undefined) {
-                        message.swipes[textSwipeId] = updatedMes;
-                    }
-                    if (!message.extra.autopic_text_swipe_payloads || typeof message.extra.autopic_text_swipe_payloads !== 'object') {
-                        message.extra.autopic_text_swipe_payloads = {};
-                    }
-                    message.extra.autopic_text_swipe_payloads[String(textSwipeId)] = currentTextSwipePayloads;
-                    if (!message.extra.autopic_text_swipe_payloads_by_hash || typeof message.extra.autopic_text_swipe_payloads_by_hash !== 'object') {
-                        message.extra.autopic_text_swipe_payloads_by_hash = {};
-                    }
-                    message.extra.autopic_text_swipe_payloads_by_hash[getAutopicTextSwipeHash(message, textSwipeId)] = currentTextSwipePayloads;
-                    message.extra.image = lastImageResult; 
-                    message.extra.inline_image = true;
-                    for (const src of newGalleryImages) syncGalleryMedia(message, src, null, ST_MEDIA);
-                    appendMediaToMessage(message, messageElement);
-                } 
-                else if (insertType === INSERT_TYPE.REPLACE) {
-                    message.mes = updatedMes;
-                    if (Array.isArray(message.swipes)) message.swipes[textSwipeId] = updatedMes;
-                }
-                
-                updateMessageBlock(currentIdx, message);
-                cleanMessageImageRecords(message);
-        await context.saveChat();
-                
-                await eventSource.emit(event_types.MESSAGE_UPDATED, currentIdx);
-                await eventSource.emit(event_types.MESSAGE_RENDERED, currentIdx);
-                
-                toastr.success(`총 ${total}개의 이미지 생성 및 저장 완료!`);
-            }
-        } catch (e) { 
-            console.error("[AutoPic] 오류:", e); 
-            toastr.error(e?.message || '이미지 생성 과정에서 오류가 발생했습니다.');
+            const src = await sdCallWithRescale({ quiet: 'true' }, prompt, request.naiPayload);
+            if (typeof src !== 'string' || !src.trim() || src.startsWith('Error')) throw new Error('이미지 생성 확장이 그림을 돌려주지 않았습니다.');
+            done.push({ src, fullTag: request.fullTag, editText: request.editText || prompt });
+        } catch (error) {
+            console.error('[AutoPic] Generation failed:', error);
+            failures.push(error?.message || '알 수 없는 오류');
         }
-    }, 200);
-});
+    }
+    if (failures.length) toastr.error(`${total}장 중 ${failures.length}장을 만들지 못했습니다. ${failures[0]}`, '오토픽');
+    if (!done.length) return;
+
+    // 만드는 동안 채팅을 옮기거나 답변을 넘겼으면 다른 글을 덮어쓰지 않는다.
+    message = currentReply(message, origin);
+    const index = getContext().chat.indexOf(message);
+    if (!message || getCurrentTextSwipeId(message) !== textSwipeId) {
+        for (const item of done) offerLostImage(item.src);
+        return;
+    }
+
+    message.extra ??= {};
+    let text = message.mes;
+    if (insertType === INSERT_TYPE.REPLACE) {
+        done.forEach((item, i) => {
+            text = replaceOrAppendAutopicTag(text, item.fullTag, createAutopicImageTag(item.src, item.editText, `tag-${i}`, message));
+        });
+    } else {
+        for (const item of done) text = replaceOrAppendAutopicTag(text, item.fullTag, '').trim();
+    }
+
+    if (insertType === INSERT_TYPE.INLINE) {
+        const legacyMedia = !ST_MEDIA.MEDIA_TYPE?.IMAGE;
+        const payloads = done.map(item => buildStoredAutopicPayload({ editText: item.editText }, message, item.src));
+        if (legacyMedia) {
+            message.extra.image_swipes = [...gallerySources(message), ...done.map(item => item.src)];
+            message.extra.autopic_swipe_payloads = [...(message.extra.autopic_swipe_payloads || []), ...payloads];
+            message.extra.image = done.at(-1).src;
+        } else for (const item of done) syncGalleryMedia(message, item.src, null, ST_MEDIA);
+        message.extra.inline_image = true;
+        message.extra.title = isDirect(getNaiParams()) ? 'AutoPic' : done.at(-1).editText;
+        message.extra.autopic_last_payload = payloads.at(-1);
+        message.mes = text;
+        (message.extra.autopic_text_swipe_payloads ??= {})[String(textSwipeId)] = payloads;
+        (message.extra.autopic_text_swipe_payloads_by_hash ??= {})[hashAutopicTextSwipeContent(text)] = payloads;
+    } else if (insertType === INSERT_TYPE.REPLACE) {
+        message.extra.title = isDirect(getNaiParams()) ? 'AutoPic' : done.at(-1).editText;
+    }
+    message.mes = text;
+    if (typeof message.swipes?.[textSwipeId] === 'string') message.swipes[textSwipeId] = text;
+
+    cleanMessageImageRecords(message);
+    updateMessageBlock(index, message);
+    if (insertType === INSERT_TYPE.INLINE) appendMediaToMessage(message, $(`.mes[mesid="${index}"]`));
+    if (insertType === INSERT_TYPE.NEW_MESSAGE) for (const item of done) await postImageMessage(context, message, item);
+    await context.saveChat();
+    await eventSource.emit(event_types.MESSAGE_UPDATED, index);
+    finishImageMessage(index);
+    toastr.success(done.length === 1 ? '그림을 넣었습니다.' : `그림 ${done.length}장을 넣었습니다.`, '오토픽');
+}
+
+// ── 글 속 그림 넘기기 ─────────────────────────────────────────
+// 파일이 지워진 그림. 이번 접속 동안만 기억하므로 파일을 되돌리면 새로고침 뒤 다시 보인다.
+const missingImages = new Set();
+function getImagePages(message, image) {
+    const slotId = image.getAttribute('data-autopic-slot'), slot = slotId && slotRecord(message, slotId);
+    const all = slotId ? slot?.images || [] : imageHistory(message, image.getAttribute('data-autopic-id')).map(src => ({ src }));
+    const key = imageKey(image.getAttribute('src')), exists = page => !missingImages.has(imageKey(page.src));
+    const pages = all.filter(exists);
+    // 보던 그림이 지워졌다면 그 자리에 올 그림.
+    const position = all.findIndex(page => imageKey(page.src) === key);
+    const substitute = pages[Math.min(all.slice(0, Math.max(position, 0)).filter(exists).length, pages.length - 1)];
+    return { slotId, pages, substitute, index: pages.findIndex(page => imageKey(page.src) === key) };
+}
+
+/** 지워진 그림은 남은 그림으로 바꾸고, 남은 그림이 없으면 자리에 글자만 남긴다. 글과 생성 원문은 그대로 둔다. */
+function hideMissingImage(image) {
+    const mesId = Number(image.closest('#chat .mes')?.getAttribute('mesid')), message = getContext().chat?.[mesId];
+    if (!message) return;
+    // 채팅을 여는 중에는 버튼 틀이 붙기 전에 여기로 올 수 있다.
+    if (!image.closest('.autopic-tag-img-wrapper')) attachTagControls(mesId);
+    if (!image.closest('.autopic-tag-img-wrapper')) return;
+    const { substitute, ...found } = getImagePages(message, image);
+    if (substitute && (found.slotId || !manualGenerationBusy)) showImagePage(mesId, message, image, substitute, found);
+    else updateImagePager(message, image);
+}
+
+/** 연결이 잠깐 끊긴 것과 구분하려고 서버가 '파일 없음'이라고 답할 때만 지워진 것으로 보고, 최근 그림에서도 뺀다. */
+async function isMissingFile(src) {
+    if (!src || new URL(src, document.baseURI).origin !== location.origin) return false;
+    const response = await fetch(src, { method: 'HEAD', cache: 'no-store' }).catch(() => null);
+    if (response?.status !== 404) return false;
+    forgetImageFile(src);
+    return true;
+}
+
+const isStyleImage = (style, key) => [style.cover, style.lastImage].some(image => image && imageKey(image) === key);
+
+/** 파일이 없어진 그림을 최근 그림과 그림체 표지에서 뺀다. */
+function forgetImageFile(src) {
+    const key = imageKey(src), settings = extension_settings[extensionName];
+    const inRecent = settings.recentImages?.some(item => imageKey(item.src) === key);
+    const owners = (getNaiParams().stylePresets || []).filter(style => isStyleImage(style, key));
+    missingImages.add(key);
+    if (inRecent) settings.recentImages = settings.recentImages.filter(item => imageKey(item.src) !== key);
+    for (const style of owners) for (const field of ['cover', 'lastImage']) if (style[field] && imageKey(style[field]) === key) delete style[field];
+    if (inRecent || owners.length) persist();
+}
+
+async function deleteImageFile(src) {
+    const response = await fetch('/api/images/delete', { method: 'POST', headers: getRequestHeaders(), body: JSON.stringify({ path: imageKey(src) }) }).catch(() => null);
+    if (!response?.ok && response?.status !== 404) return false;
+    forgetImageFile(src);
+    return true;
+}
+
+/** 글에서 그림 자리를 빼고, 그 때문에 겹친 빈 줄을 정리한다. */
+function withoutImagePlace(text, markup) {
+    const at = typeof text === 'string' ? text.indexOf(markup) : -1;
+    if (at < 0) return text;
+    const before = text.slice(0, at), after = text.slice(at + markup.length);
+    if (!after.trim()) return before.trimEnd();
+    if (!before.trim()) return after.trimStart();
+    return /\n\s*$/.test(before) && /^\s*\n/.test(after) ? `${before.trimEnd()}\n\n${after.trimStart()}` : before + after;
+}
+
+/** 글 사이 그림 한 장, 또는 그 자리에 쌓인 그림을 모두 지운다. */
+async function deleteChatImage(mesId, image) {
+    const context = getContext(), { chat } = context, message = chat[mesId], src = image?.getAttribute('src');
+    if (!message || !src) return;
+    const slotId = image.getAttribute('data-autopic-slot');
+    const isBusy = () => manualGenerationBusy || (slotId && pendingSlotRerolls.has(slotId));
+    if (isBusy()) { toastr.info('그림 만들기가 끝난 뒤에 지울 수 있습니다.', '오토픽'); return; }
+    const stacked = getImagePages(message, image).pages, count = stacked.length;
+    const keys = [src, ...stacked.map(page => page.src)].map(imageKey);
+    const covers = (getNaiParams().stylePresets || []).filter(style => keys.some(key => isStyleImage(style, key))).map(style => `‘${style.name}’`);
+    const root = el('div', `ap-root ap-dialog theme-${currentTheme()}`);
+    root.append(dialogTitle('그림 삭제'), el('p', 'ap-help ap-first', '그림 파일까지 지우며 되돌릴 수 없습니다.'));
+    if (covers.length) root.append(el('p', 'ap-help', `이 자리에 ${covers.join(', ')}의 표지로 쓰는 그림이 있습니다. 그 그림을 지우면 표지도 사라집니다.`));
+    const result = await showPopup(root, POPUP_TYPE.CONFIRM, '', {
+        okButton: count > 1 ? '이 그림만 삭제' : '삭제', cancelButton: '취소',
+        customButtons: count > 1 ? [{ text: `${count}장 모두 삭제`, result: POPUP_RESULT.CUSTOM1 }] : [],
+    });
+    if (result !== POPUP_RESULT.AFFIRMATIVE && result !== POPUP_RESULT.CUSTOM1) return;
+    if (getContext().chat !== chat || chat[mesId] !== message || !image.isConnected || image.getAttribute('src') !== src || isBusy()) {
+        toastr.warning('그동안 채팅이나 그림이 바뀌어 지우지 않았습니다. 다시 눌러 주세요.', '오토픽');
+        return;
+    }
+    const { pages, index } = getImagePages(message, image);
+    const rest = result === POPUP_RESULT.CUSTOM1 ? [] : pages.filter((_, i) => i !== index);
+    const removed = result === POPUP_RESULT.CUSTOM1 ? pages.map(page => page.src) : [src];
+    if (rest.length) {
+        if (!slotId) message.extra.autopic_image_history[image.getAttribute('data-autopic-id')] = rest.map(page => page.src);
+        showImagePage(mesId, message, image, rest[Math.max(0, Math.min(index, rest.length - 1))], { slotId, pages: rest });
+        cleanMessageImageRecords(message);
+        await context.saveChat();
+    } else {
+        const markup = slotId ? slotMarkup(slotId) : getAutopicImageTagById(message.mes, image.getAttribute('data-autopic-id')) || getAutopicImageTagBySrc(message.mes, src);
+        if (!markup || !message.mes.includes(markup)) { toastr.warning('답변 글에서 이 그림의 자리를 찾지 못해 지우지 않았습니다.', '오토픽'); return; }
+        const swipeId = getCurrentTextSwipeId(message), scrollState = captureMessageScrollState(mesId);
+        const before = message.mes, order = slotIds(before);
+        message.mes = withoutImagePlace(before, markup);
+        if (typeof message.swipes?.[swipeId] === 'string') message.swipes[swipeId] = message.mes;
+        syncTranslation(message, before, text => withoutImagePlace(slotId ? restoreSlotMarkup(text, slotId, order) : text, markup));
+        cleanMessageImageRecords(message);
+        updateMessageBlock(mesId, message);
+        await context.saveChat();
+        await announceImageChange(mesId, message);
+        finishImageMessage(mesId);
+        scheduleMessageScrollRestore(scrollState);
+    }
+    const done = await Promise.all(removed.map(deleteImageFile)), failed = done.filter(ok => !ok).length;
+    if (failed) toastr.warning(`채팅에서는 뺐지만 그림 파일 ${failed}개는 지우지 못했습니다.`, '오토픽');
+    else toastr.success(removed.length > 1 ? `그림 ${removed.length}장을 지웠습니다.` : '그림을 지웠습니다.', '오토픽');
+}
+
+async function checkMissingImage({ target: image }) {
+    if (!(image instanceof HTMLImageElement) || !image.closest('#chat .mes_text') || !(image.dataset.autopicId || image.dataset.autopicSlot)) return;
+    const src = image.getAttribute('src');
+    if (await isMissingFile(src) && image.isConnected && image.getAttribute('src') === src) hideMissingImage(image);
+}
+document.addEventListener('error', checkMissingImage, true);
+
+function updateImagePager(message, image) {
+    const { pages, index } = getImagePages(message, image), wrapper = image.parentElement;
+    wrapper.classList.toggle('autopic-image-missing', missingImages.has(imageKey(image.getAttribute('src'))));
+    let pager = wrapper.querySelector('.autopic-pager');
+    if (pages.length < 2 || index < 0) { pager?.remove(); return; }
+    if (!pager) {
+        pager = document.createElement('span');
+        pager.className = 'autopic-pager';
+        pager.innerHTML = '<button type="button" class="autopic-page-turn fa-solid fa-chevron-left" data-step="-1" title="이전 그림" aria-label="이전 그림"></button><span class="autopic-page-count" aria-live="polite"></span><button type="button" class="autopic-page-turn fa-solid fa-chevron-right" data-step="1" title="다음 그림" aria-label="다음 그림"></button>';
+        wrapper.append(pager);
+    }
+    const [previous, count, next] = pager.children, text = `${index + 1} / ${pages.length}`;
+    if (count.textContent !== text) count.textContent = text;
+    previous.disabled = index === 0;
+    next.disabled = index === pages.length - 1;
+}
+
+let pageSaveTimer;
+function turnImagePage(mesId, control) {
+    const message = getContext().chat[mesId], image = control.closest('.autopic-tag-img-wrapper')?.querySelector('img');
+    if (!image) return;
+    const found = getImagePages(message, image);
+    const page = found.index < 0 ? null : found.pages[found.index + Number(control.dataset.step)];
+    if (page) showImagePage(mesId, message, image, page, found);
+}
+
+function showImagePage(mesId, message, image, page, { slotId, pages }) {
+    const { chat } = getContext(), wrapper = image.closest('.autopic-tag-img-wrapper');
+    if (slotId) {
+        writeSlot(message, slotId, { ...page, images: pages });
+        renderMessageSlots(mesId);
+    } else {
+        // 직접 그리기는 시작할 때의 글에 그림을 넣으므로 그동안 글을 바꾸지 않는다.
+        if (manualGenerationBusy) { toastr.info('직접 그리기가 끝난 뒤에 넘길 수 있습니다.', '오토픽'); return; }
+        const tag = getAutopicImageTagById(message.mes, image.getAttribute('data-autopic-id'));
+        if (!tag) return;
+        const swap = text => typeof text === 'string' ? text.replace(tag, () => tag.replace(/\ssrc="[^"]*"/i, () => ` src="${escapeHtmlAttribute(page.src)}"`)) : text;
+        const swipeId = getCurrentTextSwipeId(message);
+        const before = message.mes;
+        message.mes = swap(before);
+        if (typeof message.swipes?.[swipeId] === 'string') message.swipes[swipeId] = message.mes;
+        syncTranslation(message, before, swap);
+        // 글을 다시 그리지 않고 그림만 바꿔 스크롤과 다른 확장의 화면을 그대로 둔다.
+        image.setAttribute('src', page.src);
+        for (const button of wrapper.querySelectorAll('[data-image-src]')) button.setAttribute('data-image-src', page.src);
+        wrapper.querySelector('.reroll-trigger')?.setAttribute('data-prompt', getAutopicImagePrompt(message, image));
+        updateImagePager(message, image);
+    }
+    clearTimeout(pageSaveTimer);
+    pageSaveTimer = setTimeout(() => { if (getContext().chat === chat) getContext().saveChat(); }, 500);
+}
 
 async function attachTagControls(mesId) {
     const context = getContext();
@@ -4070,7 +4639,7 @@ async function attachTagControls(mesId) {
     $images.each(function() {
         const $img = $(this);
         
-        if ($img.parent().hasClass('autopic-tag-img-wrapper')) return;
+        if ($img.parent().hasClass('autopic-tag-img-wrapper')) { updateImagePager(message, this); return; }
         
         const src = $img.attr('src') || "";
         const title = getAutopicImagePrompt(message, this);
@@ -4088,56 +4657,17 @@ async function attachTagControls(mesId) {
             $img.wrap(`<${element} class="autopic-tag-img-wrapper"></${element}>`);
             
             const $controls = $(`<${element} class="autopic-tag-controls"></${element}>`);
-            const $btn = $(`<${element} class="autopic-control-btn reroll-trigger fa-solid fa-rotate interactable" title="Generate Another Image" role="button" tabindex="0"></${element}>`);
+            const $btn = $(`<${element} class="autopic-control-btn reroll-trigger fa-solid fa-rotate interactable" title="다시 뽑기" aria-label="다시 뽑기" role="button" tabindex="0"></${element}>`);
             const $seedBtn = $('<button type="button" class="autopic-save-seed-trigger fa-solid fa-seedling interactable" title="시드 저장" aria-label="시드 저장"></button>');
             $btn.attr('data-mesid', mesId);
             $btn.attr('data-prompt', title);
             $btn.attr('data-autopic-id', autopicId);
             $btn.attr('data-image-src', src);
             $seedBtn.attr('data-image-src', src);
-            $controls.append($btn);
+            $controls.append($btn, `<${element} class="autopic-control-btn autopic-delete-image fa-solid fa-trash-can interactable" title="그림 삭제" aria-label="그림 삭제" role="button" tabindex="0"></${element}>`);
             const $aux = $(`<${element} class="autopic-aux-controls autopic-aux-tag"></${element}>`).append($seedBtn, imageManagementButtons(mesId));
             $img.after($controls, $aux);
+            updateImagePager(message, this);
         }
     });
 }
-/**
- * 모든 메시지를 검사하여 버튼이 누락된 곳에 부착
- */
-const initializeAllTagControls = () => {
-    const context = getContext();
-    if (context && context.chat) {
-        const chatLength = context.chat.length;
-        const startIndex = Math.max(0, chatLength - 10);
-        
-        for (let i = startIndex; i < chatLength; i++) {
-            setTimeout(() => attachTagControls(i), (i - startIndex) * 10);
-        }
-    }
-};
-
-eventSource.on(event_types.CHAT_COMPLETED, () => {
-    initializeAllAutopicMessageControls();
-});
-
-eventSource.on(event_types.CHARACTER_SELECTED, () => {
-    renderCharacterLinkUI();
-    renderCharacterPrompts();
-    initializeAllAutopicMessageControls();
-});
-
-eventSource.on(event_types.CHAT_CHANGED, () => {
-    renderCharacterLinkUI();
-    renderCharacterPrompts();
-    initializeAllAutopicMessageControls();
-});
-
-$(document).off('click.autopicTag', '.reroll-trigger').on('click.autopicTag', '.reroll-trigger', function(e) {
-    e.preventDefault(); 
-    e.stopImmediatePropagation();
-    const mesId = $(this).data('mesid');
-    const prompt = $(this).data('prompt');
-    const autopicId = $(this).attr('data-autopic-id');
-    const imageSrc = $(this).attr('data-image-src') || '';
-    handleReroll(mesId, prompt, autopicId, imageSrc);
-});
