@@ -1,6 +1,6 @@
 import { createAutopicId } from './id.mjs';
 import { parseAutopic, assertNoAutopicTags } from './structured-prompt.mjs';
-import { hasQualityTags, planMetadataImport, applyMetadataImport, RESOLUTION_PRESETS, resolutionPreset } from './nai-metadata-import.mjs';
+import { planMetadataImport, applyMetadataImport, RESOLUTION_PRESETS, resolutionPreset } from './nai-metadata-import.mjs';
 import { referenceSupport, activeReferences, buildReferences, renderReferences } from './references.mjs';
 export const MAX_IMAGE_BYTES = 40 * 1024 * 1024;
 let activeProfile;
@@ -88,7 +88,7 @@ async function inspectMetadataFile(file, getNai) {
         if (plan.settings.steps !== undefined) entries.push(`${plan.settings.steps} Steps`);
         if (plan.settings.scale !== undefined) entries.push(`Guidance ${plan.settings.scale}`);
         if (plan.shared.seed !== undefined) entries.push(`Seed ${plan.shared.seed}`);
-        if (plan.prompts.prefix !== undefined) entries.push(hasQualityTags(plan.prompts.prefix) ? '품질 태그 포함' : '품질 태그 없음');
+        if (plan.prompts.prefix !== undefined) entries.push(`품질 태그 ${{ standard: 'Standard', light: 'Light', none: '없음' }[plan.prompts.quality]}`);
         if (plan.characters.length) entries.push(`캐릭터 ${plan.characters.length}`);
         entries.forEach(text => summary.append($('<span>').text(text)));
         $('#nai_metadata_prompt').text([plan.prompts.prefix || '', plan.prompts.negative_prompt ? `UC: ${plan.prompts.negative_prompt}` : '', ...plan.characters.map((c, i) => `Character ${i + 1}: ${c.prompt}\nUC: ${c.uc}`)].filter(Boolean).join('\n\n'));

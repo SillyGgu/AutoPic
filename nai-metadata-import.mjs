@@ -25,9 +25,16 @@ export function metadataCharacters(data, warnings = []) {
 
 // 서버 플러그인 direct-models.mjs가 붙이는 글자와 같아야 한다.
 const QUALITY_TAGS = { standard: ['very aesthetic', 'masterpiece', 'no text'], light: ['very aesthetic', 'amazing quality', 'no text'] };
-/** 프롬프트 끝(또는 text: 앞)에 품질 태그가 이미 글자로 적혀 있는지 본다. */
-export function hasQualityTags(prompt) {
-    return Object.values(QUALITY_TAGS).some(tags => new RegExp(`(?:^|,)\\s*${tags.join('\\s*,\\s*')}[\\s,]*(?=$|[.\\s]*text:(?!:))`, 'i').test(prompt || ''));
+/** NovelAI는 품질 태그를 붙인 완성 프롬프트를 기록한다. 끝(또는 text: 앞)에 붙은 것을 떼고 프리셋 이름으로 돌려준다. */
+export function splitQualityTags(prompt, presets) {
+    for (const quality of presets) {
+        if (!QUALITY_TAGS[quality]) continue;
+        const match = new RegExp(`(?:^|,)\\s*${QUALITY_TAGS[quality].join('\\s*,\\s*')}[\\s,]*(?=$|[.\\s]*text:(?!:))`, 'i').exec(prompt);
+        if (!match) continue;
+        const before = prompt.slice(0, match.index), after = prompt.slice(match.index + match[0].length);
+        return { quality, prompt: before + (before && /^t/i.test(after) ? ', ' : '') + after };
+    }
+    return { quality: 'none', prompt };
 }
 
 /** Whitelist values from untrusted metadata. Never merge arbitrary metadata into settings. */
@@ -68,8 +75,10 @@ export function planMetadataImport(result, models, currentModel) {
     if (typeof base === 'string') prompts.prefix = base;
     if (typeof negative === 'string') prompts.negative_prompt = negative;
     if (Object.values(prompts).some(t => t.length > 60000)) throw new Error('프롬프트가 너무 깁니다.');
-    // PNG metadata holds the final prompt, including quality/UC/dataset tags. Keep them where they were written.
-    Object.assign(prompts, { quality: 'none', ucPreset: 'none', dataset: 'anime' });
+    // PNG metadata holds the final prompt. Quality tags become the preset again; UC/dataset tags stay as text.
+    const split = splitQualityTags(prompts.prefix ?? '', profile.qualityPresets);
+    if (prompts.prefix !== undefined) prompts.prefix = split.prompt;
+    Object.assign(prompts, { quality: split.quality, ucPreset: 'none', dataset: 'anime' });
     settings.transparent = profile.transparency && data.tag_hint_transparent_background === true;
     // The transparent tag is already inside an imported final prompt.
     if (settings.transparent) prompts.transparent = false;
