@@ -475,7 +475,10 @@
 .autopic-tag-controls, .autopic-aux-controls { position: absolute; top: 14px; z-index: 10; display: flex; gap: 6px; opacity: 0; pointer-events: none; transition: opacity .15s; }
 .autopic-tag-controls { right: 8px; }
 .autopic-aux-controls { left: 8px; }
-.autopic-media-owner .mes_media_container > .autopic-aux-controls { top: 8px; }
+/* 메시지 아래 그림은 위아래에 ST 버튼 줄이 있다. 그 사이에 가로 한 줄로 두고, 아주 낮은 그림에서는 넘기기 화살표가 위에 온다. */
+.autopic-media-owner .mes_media_container > .autopic-aux-controls { top: 42px; flex-direction: row; max-width: calc(100% - 16px); }
+.autopic-media-owner .mes_media_container > .autopic-aux-controls > button { flex: 0 1 auto; min-width: 0; }
+.autopic-media-owner .mes_media_container > .mes_img_swipes { z-index: 11; }
 :is(.autopic-tag-img-wrapper, .autopic-media-owner .mes_media_container):is(:hover, .ui-active, :focus-within) > :is(.autopic-tag-controls, .autopic-aux-controls) { opacity: 1; pointer-events: auto; }
 .autopic-control-btn, .autopic-aux-controls > button { display: inline-flex !important; align-items: center; justify-content: center; width: 34px !important; height: 34px !important; margin: 0; padding: 0 !important; border: 1px solid rgb(255 255 255 / 25%) !important; border-radius: 8px !important; background: rgb(0 0 0 / 62%) !important; color: #fff !important; font-size: 15px !important; cursor: pointer; }
 .autopic-control-btn:hover, .autopic-aux-controls > button:hover { background: rgb(0 0 0 / 85%) !important; }
@@ -493,8 +496,8 @@
     .autopic-media-owner .mes_media_container.ui-active :is(.mes_img_controls, .mes_img_swipes) { opacity: 1 !important; pointer-events: auto !important; }
     /* 좁은 그림에서 오른쪽 버튼과 겹치지 않게 세로로 둔다. */
     .autopic-aux-controls { flex-direction: column; }
-    .autopic-media-owner .mes_media_container > .autopic-aux-controls { top: 46px; }
     .autopic-control-btn, .autopic-aux-controls > button, .autopic-pager > button.autopic-page-turn { width: 40px !important; height: 40px !important; }
+    .autopic-media-owner .mes_media_container > .autopic-aux-controls > button { height: 36px !important; }
 }
 
 /* ── 화면 크기 ────────────────────────────────────── */
