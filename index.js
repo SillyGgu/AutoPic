@@ -7,7 +7,7 @@ import {
 } from './prompt-templates.mjs';
 import { composeManualPrompt, requestManualPrompt } from './manual-prompt.mjs';
 import { bindManualPresetSelection, showManualGenerationOptions } from './manual-ui.mjs';
-import { removeManualArtifacts, hasManualArtifacts, manualParagraphs, manualContext, parseManualPlan, insertManualIllustrations } from './manual-generation.mjs';
+import { cutImage, removeManualArtifacts, hasManualArtifacts, manualParagraphs, manualContext, parseManualPlan, insertManualIllustrations, insertIntoTranslation } from './manual-generation.mjs';
 import { slotMarkup, slotIds, slotRecord, reserveSlot, writeSlot, addSlotPage, renderSlots, clearSlotPrompts, pruneSlots, configureSlotProtection, slotSubscription, restoreSlotMarkup, stripSlotLeftovers } from './image-slots.mjs';
 import * as ST_MEDIA from '../../../constants.js';
 import { gallerySources, selectedGallerySource, recoverGalleryRecords, syncGalleryMedia } from './gallery.mjs';
@@ -3627,10 +3627,7 @@ function syncManualTranslation(message, oldText, newText, paragraphs, items, opt
     message.mes = newText;
     syncTranslation(message, oldText, value => {
         const text = options.mode === 'replace' ? stripSlotLeftovers(removeManualArtifacts(value)) : value;
-        const translated = manualParagraphs(text, stripAutopicRuntimeMarkup);
-        // A translation may merge paragraphs. Preserve its text and place images at the bottom then.
-        const mapped = translated.length === paragraphs.length ? items : items.map(item => ({...item, after:'bottom'}));
-        return insertManualIllustrations(text, translated, mapped);
+        return insertIntoTranslation(text, paragraphs, items, stripAutopicRuntimeMarkup);
     });
 }
 
@@ -4425,7 +4422,10 @@ async function generateForMessage(message, picRequests, origin) {
             text = replaceOrAppendAutopicTag(text, item.fullTag, createAutopicImageTag(item.src, item.editText, `tag-${i}`, message));
         });
     } else {
-        for (const item of done) text = replaceOrAppendAutopicTag(text, item.fullTag, '').trim();
+        for (const item of done) {
+            const tag = sourceTag(text, item.fullTag);
+            text = (tag && text.includes(tag) ? withoutImagePlace(text, tag) : replaceOrAppendAutopicTag(text, item.fullTag, '')).trim();
+        }
     }
 
     if (insertType === INSERT_TYPE.INLINE) {
@@ -4516,11 +4516,7 @@ async function deleteImageFile(src) {
 /** 글에서 그림 자리를 빼고, 그 때문에 겹친 빈 줄을 정리한다. */
 function withoutImagePlace(text, markup) {
     const at = typeof text === 'string' ? text.indexOf(markup) : -1;
-    if (at < 0) return text;
-    const before = text.slice(0, at), after = text.slice(at + markup.length);
-    if (!after.trim()) return before.trimEnd();
-    if (!before.trim()) return after.trimStart();
-    return /\n\s*$/.test(before) && /^\s*\n/.test(after) ? `${before.trimEnd()}\n\n${after.trimStart()}` : before + after;
+    return at < 0 ? text : cutImage(text, at, at + markup.length);
 }
 
 /** 글 사이 그림 한 장, 또는 그 자리에 쌓인 그림을 모두 지운다. */

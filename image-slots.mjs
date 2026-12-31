@@ -1,4 +1,5 @@
 import { createAutopicId } from './id.mjs';
+import { cutImages } from './manual-generation.mjs';
 // Persist only this safe HTML in mes. Image URLs and generation sources live in extra.
 export const SLOT_PATTERN = '<span class="autopic-image-slot" data-autopic-slot="([a-zA-Z0-9-]+)">\\[AutoPic 이미지\\]</span>';
 export const SLOT_RULE = `/${SLOT_PATTERN}/g`;
@@ -66,7 +67,7 @@ export function clearSlotPrompts(message) {
 }
 // 번역기가 자리 표시의 따옴표나 글자를 바꾸면 태그 없이 이런 글자만 남기도 한다.
 const LEFTOVER = /\[\s*AutoPic[^\]\n]{0,20}\]/gi;
-export const stripSlotLeftovers = text => String(text ?? '').replace(/<span\b[^>]*data-autopic-slot[^>]*>[^<]*<\/span\s*>/gi, '').replace(LEFTOVER, '');
+export const stripSlotLeftovers = text => cutImages(cutImages(String(text ?? ''), /<span\b[^>]*data-autopic-slot[^>]*>[^<]*<\/span\s*>/gi), LEFTOVER);
 /** 번역기가 망가뜨린 이 그림의 자리 표시를 원래 모양으로 되돌린다. order: 원문에 있는 자리의 차례. */
 export function restoreSlotMarkup(text, id, order) {
     if (text.includes(slotMarkup(id))) return text;
